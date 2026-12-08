@@ -2,7 +2,7 @@
 
 ## 分支与发布状态
 
-- 正式版小bug修复在dev进行，当前正式基线为v0.1.5（938250a）；Maa代码保留于codex/maa-development，不混入本轮修复。
+- 正式版小问题在 `dev` 修复，公开基线以 GitHub Release 为准。Maa 分支保留于 `codex/maa-development`。
 - 原生迁移按用户要求暂停，检查点只保留在 codex/native-lightweight；dev 继续维护原 WPF 启动器，不将迁移原型混入开发包。
 - 用户于 2026-10-08 验收开发包 20261008105040 通过并授权公开 v0.1.5，Release 工作流成功，ZIP 与 SHA256 已公开，说明只保留修复内容。后续版本仍须各自验收和授权，旧授权不延续。
 
@@ -25,8 +25,9 @@
 ## 版本与目录
 
 - 正式版本严格使用 `MAJOR.MINOR.PATCH`，标签 `vMAJOR.MINOR.PATCH`，包名 `BqtjLauncher-vMAJOR.MINOR.PATCH-win-x86.zip`，固定输出 `artifacts/release/`。
+- 正式发布同时携带同版本的 `BqtjScriptComponent-vMAJOR.MINOR.PATCH-win-x64.zip`。两个 ZIP 各带 SHA256，作为独立附件放在同一个 GitHub Release 中。
 - 修复及小幅改进递增 PATCH；较大功能增量经用户确定后递增 MINOR 并清零 PATCH；不兼容的大改才递增 MAJOR。不要根据构建次数递增。
-- 正式版本序列仅以 GitHub 远程正式 Release 为准。本地历史编号已废除，不占用版本号。当前最新正式版为v0.1.5。每次分配前核对远程 Release 与标签，已存在远程标签先调查，不覆盖或移动。
+- 正式版本序列以 GitHub 远程正式 Release 为准。本地历史编号已废除，不占用版本号。每次分配前核对远程 Release 与标签，已存在远程标签先调查，不覆盖或移动。
 - 开发包统一 `0.0.0-dev.<时间戳>`，不占用正式序列。历史本地包仅作开发证据，不作为正式版本基线。
 - 正式包同名文件或目录已存在时停止；若是已废除的本地历史编号，根据用户本次指令删除已废除的旧产物后再构建，远程已公开版本仍禁止覆盖。发布失败先调查，不借换版本号掩盖失败。
 - `-HotUpdate` 仅表示包结构，不能绕过开发目录或正式版门槛。

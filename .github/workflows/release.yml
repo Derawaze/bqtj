@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   release:
-    name: Build Windows x86 release
+    name: Publish Windows launcher and vision component
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -30,19 +30,22 @@ jobs:
         with:
           global-json-file: global.json
 
-      - name: Set up 32-bit MinGW
+      - name: Set up MinGW toolchains
         id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW32
           update: true
-          install: mingw-w64-i686-gcc
+          install: mingw-w64-i686-gcc mingw-w64-x86_64-gcc
 
       - name: Restore and test
         run: |
           dotnet restore BqtjLauncher.sln
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet test BqtjLauncher.sln --configuration Release --no-restore --verbosity normal
+          # 与 CI 一致，实际 WPF 启动测试在独立 testhost 运行。
+          dotnet test tests/BqtjLauncher.Application.Tests/BqtjLauncher.Application.Tests.csproj --configuration Release --no-restore --filter FullyQualifiedName~GameWindowStartupDisplayTests --verbosity normal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test BqtjLauncher.sln --configuration Release --no-restore --filter FullyQualifiedName!~GameWindowStartupDisplayTests --verbosity normal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify managed formatting
@@ -63,18 +66,25 @@ jobs:
             }
           }
 
-      - name: Build release archive
+      - name: Build and verify release archives
         env:
           BQTJ_MINGW32_GCC: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\gcc.exe
+          BQTJ_MINGW64_GXX: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\g++.exe
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $version = $env:RELEASE_TAG.Substring(1)
           ./tools/Publish-Release.ps1 -Version $version -ReleaseApproved -OutputDirectory ./artifacts/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 工作流从 MINGW32 启动，编译视觉组件时让 x64 子工具加载对应 DLL。
+          $env:Path = (Split-Path -Parent $env:BQTJ_MINGW64_GXX) + ';' + $env:Path
+          ./tools/Publish-ScriptComponent.ps1 -Version $version -ReleaseApproved -Compiler64Path $env:BQTJ_MINGW64_GXX
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tools/Test-ScriptUpdate.ps1 -LauncherArchivePath "artifacts/release/BqtjLauncher-$env:RELEASE_TAG-win-x86.zip" -ComponentArchivePath "artifacts/release/BqtjScriptComponent-$env:RELEASE_TAG-win-x64.zip"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BqtjLauncher-${{ github.ref_name }}-win-x86
+          name: BqtjLauncher-${{ github.ref_name }}-windows
           path: |
             artifacts/release/*.zip
             artifacts/release/*.sha256
@@ -86,12 +96,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $archive = @(Get-ChildItem -LiteralPath artifacts/release -Filter '*.zip')
-          $checksum = @(Get-ChildItem -LiteralPath artifacts/release -Filter '*.sha256')
-          if ($archive.Count -ne 1 -or $checksum.Count -ne 1) {
-            throw '发布目录必须包含一个 ZIP 归档和一个 SHA-256 校验文件。'
+          $launcher = "artifacts/release/BqtjLauncher-$env:RELEASE_TAG-win-x86.zip"
+          $component = "artifacts/release/BqtjScriptComponent-$env:RELEASE_TAG-win-x64.zip"
+          $assets = @($launcher, "$launcher.sha256", $component, "$component.sha256")
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "缺少发布附件：$asset" }
           }
-          $assets = @($archive[0].FullName, $checksum[0].FullName)
           $notes = "docs/release-$($env:RELEASE_TAG).md"
           if (-not (Test-Path -LiteralPath $notes)) { throw "缺少发布说明：$notes" }
           # 先完整上传到草稿，再公开；上传失败时不会留下缺附件的正式版本。
