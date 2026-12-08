@@ -109,7 +109,10 @@ jobs:
       - name: Verify script manager UI and shared vision
         env:
           BQTJ_MINGW64_GXX: ${{ steps.msys2.outputs.msys2-location }}\mingw64\bin\g++.exe
-        run: ./tools/Test-ScriptManagement.ps1 -Compiler64Path $env:BQTJ_MINGW64_GXX -AllowNonInteractive
+        run: |
+          # 此步骤从 MINGW32 环境启动，x64 编译器的子进程需要从 PATH 找到配套 DLL。
+          $env:Path = (Split-Path -Parent $env:BQTJ_MINGW64_GXX) + ';' + $env:Path
+          ./tools/Test-ScriptManagement.ps1 -Compiler64Path $env:BQTJ_MINGW64_GXX -AllowNonInteractive
       - name: Build self-contained Windows package
         env:
           BQTJ_MINGW32_GCC: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\gcc.exe
