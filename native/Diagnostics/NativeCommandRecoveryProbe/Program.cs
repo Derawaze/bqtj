@@ -65,7 +65,8 @@ controller.LineObserver = line =>
     if (line == "stage probe-show-received") controllerShowStarted.TrySetResult();
 };
 controller.Start(0, 950, 600);
-await controller.ReloadAsync();
+// 虚构宿主使用普通渲染模式，验证刷新尺寸恢复与关闭时的排队清理。
+await controller.ReloadAsync(directMode: false, cancellationToken: CancellationToken.None);
 Console.WriteLine("PASS: 控制器启动与刷新尺寸恢复");
 var sameSpeedRejected = false;
 try
@@ -77,7 +78,7 @@ catch (InvalidOperationException) { sameSpeedRejected = true; }
 Require(sameSpeedRejected, "同档变速重新确认");
 var controllerShow = controller.ShowAsync();
 await controllerShowStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-var queuedReload = controller.ReloadAsync();
+var queuedReload = controller.ReloadAsync(directMode: false, cancellationToken: CancellationToken.None);
 controller.Dispose();
 foreach (var pending in new[] { controllerShow, queuedReload })
 {
