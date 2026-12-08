@@ -505,7 +505,8 @@ public sealed class ShuraExecutorTests
     {
         var vision = new ShuraVision { HideWaveNumbers = true, HideCrystalReward = true, ExitArrowCrop = frame };
         vision.Records[0] = 0;
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        // 测试限时覆盖进关、连续两帧识别和退关，在并行 CI 中也留够结算时间。
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await RunAsync(vision, new(9), token: stop.Token);
         Assert.Equal(9, vision.Records[0]);
         Assert.Single(vision.Actions, action => action == "退出关卡");
