@@ -13,11 +13,187 @@ public sealed class OfficialScriptExecutorTests
 {
     private static readonly System.Text.Json.JsonSerializerOptions TraceJsonOptions = new()
     { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-    private static readonly string[] ExpectedActions = ["读取存档", "存档8", "助理", "日常操作复制", "运行", "确定运行", "退出存档", "确定退出"];
+    private static readonly string[] ExpectedActions = ["读取存档", "存档8", "助理", "日常操作复制", "运行", "确定运行", "收起日常侧栏", "退出存档", "确定退出"];
+    private static readonly string[] SidebarExitActions = ["收起日常侧栏", "退出存档", "确定退出"];
     private static readonly string[] TakeoverActions = ["系统", "退出存档", "确定退出"];
+    private static readonly string[] FailedEntryActions = ["读取存档", "存档5"];
     private static readonly string[] OneRoundActions = ["寒光市", "天空顶", "正常", "地狱四", "关卡系统", "退出关卡", "确定退出关卡", "关闭评价"];
     private static readonly string[] RetryRoundActions = ["关卡系统", "退出关卡", "确定退出关卡", "关闭评价", "寒光市", "天空顶", "正常", "地狱四"];
     private static readonly bool[] CompletedAiChanges = [false, true];
+
+    [Theory]
+    [InlineData("编辑中1行", "《脚本6》", true)]
+    [InlineData("编辑中1行", "脚本6#", false)]
+    [InlineData("编辑中2行", "《脚本6》", false)]
+    [InlineData("编辑中1行", "《个人日常》", false)]
+    public void AuxiliaryEditorOnlyReplacesTheConfirmedOneLineDefaultDraft(string counter, string title, bool canReplace)
+    {
+        var frame = new ScriptVisionFrame(1, 0, [
+            new(counter, new(304, 86, 70, 17), .99),
+            new(title, new(341, 125, 53, 17), .91)
+        ]);
+        Assert.Equal(canReplace, OfficialScriptExecutor.FindBlankMaterialDraftTitle(frame) is not null);
+    }
+
+    [Fact]
+    public void AuxiliaryEditorCanSaveWithTheFullPresetWhenTheLineCountDigitIsMissing()
+    {
+        // 行数漏读且分隔逗号读成句号时，仍可按顺序确认五条指令。
+        ScriptText[] visible = [
+            new("编辑中行", new(304, 86, 70, 17), .99),
+            new("辅助刷材料脚本》", new(343, 126, 104, 14), .91),
+            new("购买，龙首，纪念币.1", new(338, 147, 113, 17), .91),
+            new("切换P1,小白", new(339, 168, 69, 17), .91),
+            new("上装备.p1.龙首", new(340, 191, 87, 17), .91),
+            new("上装备，p1.远视镜", new(339, 213, 98, 17), .91),
+            new("上装备，p1.超远视镜", new(340, 234, 112, 17), .91)
+        ];
+        Assert.NotNull(OfficialScriptExecutor.FindMaterialPresetTitle(new(1, 0, visible)));
+        Assert.Null(OfficialScriptExecutor.FindMaterialPresetTitle(new(2, 0, visible[..^1])));
+        var last = visible[^1];
+        visible[^1] = visible[^2] with { Bounds = last.Bounds };
+        visible[^2] = last with { Bounds = visible[^2].Bounds };
+        Assert.Null(OfficialScriptExecutor.FindMaterialPresetTitle(new(3, 0, visible)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetainedMaterialCheckpointUsesCurrentBattleAndOnlyExitsAtTheRemainingTarget(bool savedClear)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-material-checkpoint-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构续刷")).Id))!;
+            var progress = new DailyMaterialFarmProgress
+            {
+                Completed = 2,
+                NextQuotaCheck = 10,
+                Phase = DailyMaterialFarmPhase.Battle,
+                SessionId = session.Id,
+                RoundClearConfirmed = savedClear
+            };
+            var vision = new MenuVision { State = "battle", FarmMode = "正常", HideAllArrows = savedClear };
+            var trace = new List<ScriptTraceEvent>();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await new OfficialScriptExecutor(vision, trace: trace.Add).FarmDailyMaterialsAsync(session,
+                new("天空顶", "地狱四", 3, true) { Progress = progress }, (_, _) => { }, timeout.Token);
+            Assert.Equal(3, progress.Completed); Assert.Equal(DailyMaterialFarmPhase.Complete, progress.Phase);
+            Assert.DoesNotContain("寒光市", vision.Actions); Assert.DoesNotContain("地狱四", vision.Actions);
+            Assert.Single(vision.Actions, action => action == "退出关卡"); Assert.Equal("world", vision.State);
+            Assert.Equal(savedClear, trace.Any(item => item.Event == "material-battle-evidence" && item.Result == "retained-round-clear"));
+            Assert.Single(trace, item => item.Event == "president-auto-pickup");
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("full", true)]
+    [InlineData("partial", false)]
+    [InlineData("blue", false)]
+    [InlineData("missing", false)]
+    [InlineData("old-host", false)]
+    [InlineData("old-component", false)]
+    public async Task MapQuotaSkipsEntryOnlyWhenBothCountersAreFullAndGreen(string quotaState, bool skip)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-map-quota-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构地图预检")).Id))!;
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                DropWaveDigitAfterClear = true,
+                PlayerAtSurveyPoint = true,
+                SupportsBackgroundHover = quotaState != "old-component",
+                SupportsTextInput = skip,
+                MapQuotaState = quotaState
+            };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await new OfficialScriptExecutor(vision).FarmDailyMaterialsAsync(session,
+                new("天空顶", "地狱四", 1), (_, _) => { }, timeout.Token);
+            Assert.Equal(skip ? "city" : "world", vision.State);
+            Assert.Equal(skip, vision.LevelClick is null);
+            Assert.Equal(quotaState == "old-component" ? 0 : quotaState == "missing" ? 2 : 1, vision.MapQuotaReads);
+            Assert.Equal(quotaState == "old-component" ? 0 : quotaState == "missing" ? 2 : 1, vision.MapQuotaClears);
+            Assert.Equal(1, vision.Actions.Count(action => action == "寒光市"));
+            if (skip) { Assert.Equal(0, vision.BattleFrames); Assert.Equal(0, vision.Movements); }
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task SkyTopRunsTheHelperBeforeManualPickupRunsOnly(bool hasPresident, bool precheck)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-sky-top-helper-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构天空顶辅助")).Id))!;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                SupportsTextInput = true,
+                DailyNames = [MaterialPreparationScript.Name],
+                SupportsBackgroundHover = precheck,
+                MapQuotaState = "partial",
+                OnDifficultySelected = stop.Cancel
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OfficialScriptExecutor(vision).FarmDailyMaterialsAsync(session,
+                new("天空顶", "地狱四", 1, hasPresident), (_, _) => { }, stop.Token));
+            Assert.Contains("地狱四", vision.Actions);
+            if (hasPresident) Assert.DoesNotContain("确定运行", vision.Actions);
+            else
+            {
+                Assert.Contains(MaterialPreparationScript.Name, vision.Actions);
+                Assert.InRange(vision.Actions.IndexOf("确定运行"), 0, vision.Actions.IndexOf("地狱四") - 1);
+            }
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedMapPreflightClearsHoverAndDoesNotEnter(bool uncertain)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-map-quota-stop-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构预检中断")).Id))!;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                SupportsBackgroundHover = true,
+                MapQuotaState = uncertain ? "uncertain" : "full",
+                OnMapQuotaRead = uncertain ? null : () => stop.Cancel()
+            };
+            var run = new OfficialScriptExecutor(vision).FarmDailyMaterialsAsync(session, new("天空顶", "地狱四", 1), (_, _) => { }, stop.Token);
+            if (uncertain) await Assert.ThrowsAsync<InvalidOperationException>(() => run);
+            else await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+            Assert.Null(vision.LevelClick); Assert.Equal(1, vision.MapQuotaClears);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
 
     [Theory]
     [InlineData(false)]
@@ -93,8 +269,10 @@ public sealed class OfficialScriptExecutorTests
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
     }
 
-    [Fact]
-    public async Task ReplayUsesFixedButtonsWhenTheMenuLabelIsHidden()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplayUsesFixedButtonsWhenTheMenuLabelIsHidden(bool settingsOtherTab)
     {
         var root = Path.Combine(Path.GetTempPath(), "bqtj-fixed-replay-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -110,12 +288,14 @@ public sealed class OfficialScriptExecutorTests
                 DropWaveDigitAfterClear = true,
                 PlayerAtSurveyPoint = true,
                 ReplayHud = ["7/7 01:35"],
-                HideReplayLabel = true
+                HideReplayLabel = true,
+                StartSettingsOnDisplay = settingsOtherTab
             };
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             await new OfficialScriptExecutor(vision).FarmDailyMaterialsAsync(session, new("天空顶", "地狱四", 2), (_, _) => { }, stop.Token);
             Assert.Equal(1, vision.Replays); Assert.Equal("world", vision.State);
             Assert.Equal((470, 309), vision.ReplayPoint); Assert.Equal((420, 315), vision.ReplayConfirmPoint);
+            Assert.Equal(settingsOtherTab ? 1 : 0, vision.SystemTabSelections);
         }
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
     }
@@ -242,6 +422,125 @@ public sealed class OfficialScriptExecutorTests
     }
 
     [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task PostBattleQuotaUsesBackgroundCoordinatesAndClearsTheLease(bool president, bool full)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-battle-quota-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构战后限额")).Id))!;
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                DropWaveDigitAfterClear = true,
+                PlayerAtSurveyPoint = true,
+                SupportsBackgroundHover = true,
+                MapQuotaState = "partial",
+                QuotaFull = full,
+                SplitQuotaDigits = true,
+                ReplayHud = ["7/7 01:35"]
+            };
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var run = new OfficialScriptExecutor(vision, trace: item =>
+            {
+                if (!full && item.Event == "quota-read" && item.Result == "not-full") stop.Cancel();
+            }).FarmDailyMaterialsAsync(session, new("天空顶", "地狱四", null, president), (_, _) => { }, stop.Token);
+            if (full) await run;
+            else await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+            Assert.Equal(1, vision.BackgroundBattleQuotaReads);
+            Assert.Equal(1, vision.BattleQuotaClears);
+            Assert.Equal(0, vision.LegacyBattleQuotaReads);
+            Assert.Equal(9, vision.Replays); Assert.Equal(full ? "world" : "battle-system", vision.State);
+            Assert.Single(vision.CounterSnapshots);
+            Assert.Equal(vision.LastQuotaSnapshot, vision.CounterSnapshots[0]);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnavailableBattleQuotaDoesNotUseLegacyHoverOrClaimFull(bool oldHost)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-battle-quota-missing-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构限额缺失")).Id))!;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                DropWaveDigitAfterClear = true,
+                PlayerAtSurveyPoint = true,
+                SupportsBackgroundHover = true,
+                MapQuotaState = "partial",
+                ReplayHud = ["7/7 01:35"],
+                HoverAppearsAfter = int.MaxValue,
+                BattleHoverFailure = oldHost ? "background-hover-unavailable" : null
+            };
+            var events = new List<ScriptTraceEvent>();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OfficialScriptExecutor(vision, trace: item =>
+            {
+                events.Add(item);
+                if (item.Event == "quota-read" && (oldHost || item.Attempt == 4)) stop.Cancel();
+            }).FarmDailyMaterialsAsync(session, new("天空顶", "地狱四", null), (_, _) => { }, stop.Token));
+            Assert.Equal(oldHost ? 1 : 4, vision.BackgroundBattleQuotaReads);
+            Assert.Equal(vision.BackgroundBattleQuotaReads, vision.BattleQuotaClears);
+            Assert.Equal(0, vision.LegacyBattleQuotaReads); Assert.Equal(9, vision.Replays);
+            Assert.DoesNotContain(events, item => item.Event == "quota-read" && item.Result == "full");
+            Assert.Equal("battle-system", vision.State);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedBattleQuotaClearsHoverAndPreservesTheBattle(bool uncertain)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-battle-quota-stop-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构限额中断")).Id))!;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                DropWaveDigitAfterClear = true,
+                PlayerAtSurveyPoint = true,
+                SupportsBackgroundHover = true,
+                MapQuotaState = "partial",
+                ReplayHud = ["7/7 01:35"],
+                BattleHoverFailure = uncertain ? "input-uncertain" : null,
+                OnBattleQuotaRead = uncertain ? null : () => stop.Cancel()
+            };
+            var run = new OfficialScriptExecutor(vision).FarmDailyMaterialsAsync(session,
+                new("天空顶", "地狱四", null), (_, _) => { }, stop.Token);
+            if (uncertain) await Assert.ThrowsAsync<InvalidOperationException>(() => run);
+            else await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+            Assert.Equal(1, vision.BackgroundBattleQuotaReads); Assert.Equal(1, vision.BattleQuotaClears);
+            Assert.Equal(0, vision.LegacyBattleQuotaReads); Assert.Equal(9, vision.Replays);
+            Assert.Equal("battle-system", vision.State);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task QuotaReadingRefreshesTheBackgroundHoverWhenTheFirstMessagesDoNotOpenIt(bool hideLabel)
@@ -308,6 +607,7 @@ public sealed class OfficialScriptExecutorTests
     [Theory]
     [InlineData("简单", 370, 182)]
     [InlineData("超难", 584, 237)]
+    [InlineData("神难", 370, 292)]
     [InlineData("炼狱", 584, 292)]
     [InlineData("地狱三", 370, 402)]
     [InlineData("地狱四", 584, 402)]
@@ -365,6 +665,128 @@ public sealed class OfficialScriptExecutorTests
                 new("天空顶", "地狱四", 1), (_, _) => { }, timeout.Token);
             Assert.True(vision.EarlyMaterialCollected, "识别暂时消失不能代替实际走到材料附近。");
             if (second) Assert.True(vision.SecondMaterialCollected, "补捡后新显露的同堆材料仍需处理，不能立即暂停。");
+            Assert.Equal("world", vision.State);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(true, 1)]
+    [InlineData(true, 2)]
+    public async Task SkyTopPartsPicksTheFirstScreenPileOrRestartsAfterOneSearch(bool hasPile, int sidebarClicksToClose)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-parts-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构天空顶零件")).Id))!;
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                DropWaveDigitAfterClear = true,
+                PartsPile = hasPile,
+                BattleSidebarClicksToClose = sidebarClicksToClose,
+                SupportsBackgroundHover = true,
+                MapQuotaState = "full",
+                BagFull = hasPile
+            };
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            var trace = new List<ScriptTraceEvent>();
+            var options = DailyMaterialFarmOptions.Parse("天空顶", "地狱四", "-1") with { Progress = new() };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OfficialScriptExecutor(vision, trace: trace.Add)
+                .FarmDailyMaterialsAsync(session, options, (stage, _) =>
+                {
+                    if (stage == "重玩关卡并确认") stop.Cancel();
+                }, stop.Token));
+
+            Assert.Equal(DailyMaterialFarmPhase.Replay, options.Progress.Phase);
+            Assert.Equal(1, options.Progress.Completed);
+            Assert.Equal(0, vision.MapQuotaReads);
+            Assert.Equal(0, vision.QuotaReads);
+            Assert.Equal(hasPile, vision.BagTidied);
+            Assert.Equal(sidebarClicksToClose, vision.BattleSidebarClicks);
+            Assert.Equal(hasPile ? 0 : 1, vision.CombinedAiRiseCount);
+            Assert.Contains(trace, entry => entry.Event == "parts-pickup" && entry.Result == (hasPile ? "one-pass" : "no-pile"));
+            Assert.Equal(hasPile, trace.Any(entry => entry.Event == "parts-pile" && entry.Result == "first-screen"));
+            Assert.True(vision.TidiedBeforeMovement);
+            Assert.True(vision.AiEnabled);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(10750, true, false)]
+    [InlineData(0, false, false)]
+    [InlineData(0, false, true)]
+    public async Task SkyTopStartsAsSoonAsTheBattleIsReadyAndOnlyEnablesAiInAnActiveFight(
+        int loadMilliseconds, bool aiInitiallyOn, bool mustEnable)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-fast-battle-start-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构入关准备")).Id))!;
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                BattleLoadMilliseconds = loadMilliseconds,
+                AiEnabled = aiInitiallyOn,
+                ShowRewardBanner = true,
+                ShowRewardOnlyWithAi = mustEnable,
+                BattleWaveText = "1/7 00:12",
+                HideAllArrows = true
+            };
+            var trace = new List<ScriptTraceEvent>();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(19));
+            await new OfficialScriptExecutor(vision, trace: trace.Add).FarmDailyMaterialsAsync(session,
+                new("天空顶", "地狱四", 1, true), (_, _) => { }, timeout.Token);
+
+            Assert.Equal(mustEnable ? [true] : Array.Empty<bool>(), vision.AiChanges);
+            Assert.Equal("world", vision.State);
+            Assert.Single(trace, entry => entry.Event == "president-auto-pickup");
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PickupContinuesWhenTheFirstCalibrationFrameShowsNoMovement(bool firstPressDropped)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-pickup-calibration-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构移动校准")).Id))!;
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                DropWaveDigitAfterClear = true,
+                VisibleMaterialDuringRise = true,
+                FirstCalibrationPressDropped = firstPressDropped,
+                FirstCalibrationFrameDelayed = !firstPressDropped
+            };
+            var trace = new List<ScriptTraceEvent>();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            await new OfficialScriptExecutor(vision, trace: trace.Add)
+                .FarmDailyMaterialsAsync(session, new("天空顶", "地狱四", 1), (_, _) => { }, timeout.Token);
+
+            long?[] expectedPresses = firstPressDropped ? [50, 100] : [50];
+            Assert.Equal(expectedPresses, trace.Where(item => item.Event == "pickup-calibration" && item.Result == "S")
+                .Select(item => item.DurationMs));
+            Assert.True(vision.EarlyMaterialCollected);
+            Assert.Equal(0, vision.Replays);
             Assert.Equal("world", vision.State);
         }
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
@@ -635,6 +1057,171 @@ public sealed class OfficialScriptExecutorTests
     }
 
     [Theory]
+    [InlineData("胜利")]
+    [InlineData("失败")]
+    public async Task MaterialBattleTimeoutUsesSystemExitThenReentersTheSameDifficulty(string resultTitle)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-battle-limit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构战斗时限")).Id))!;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var entries = 0;
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                HideAllArrows = true,
+                BattleWaveText = "1/7 52:05",
+                ExitResultTitle = resultTitle,
+                OnDifficultySelected = () => { if (++entries == 2) stop.Cancel(); }
+            };
+            var stages = new List<string>();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OfficialScriptExecutor(vision)
+                .FarmDailyMaterialsAsync(session, new("天空顶", "地狱三", 1), (stage, _) => stages.Add(stage), stop.Token));
+            Assert.Equal(2, entries); Assert.Equal(0, vision.Replays);
+            Assert.Equal(2, vision.Actions.Count(action => action == "天空顶"));
+            Assert.Contains("退出关卡", vision.Actions); Assert.Contains("确定退出关卡", vision.Actions);
+            Assert.Contains(stages, stage => stage.Contains("超过30分钟", StringComparison.Ordinal));
+            Assert.DoesNotContain(stages, stage => stage.StartsWith("已完成1次", StringComparison.Ordinal));
+            Assert.Equal(SkyTopMenuLayout.Difficulty("地狱三"), vision.DifficultyClick);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(true, false, 1)]
+    [InlineData(false, false, 2)]
+    [InlineData(false, true, 4)]
+    public async Task CangMuClearsWithTheBannerOrAConfirmedExitAfterTheDrawLimit(bool showBanner, bool missingSecondArrow, int expectedFrame)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-cangmu-clear-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构苍木道")).Id))!;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var vision = new MenuVision
+            {
+                State = "battle",
+                FarmMode = "正常",
+                SupportsBackgroundHover = true,
+                BattleWaveText = showBanner ? "9/10 00:07" : "10/10 00:07",
+                ShowRewardBanner = showBanner,
+                HideAllArrows = showBanner,
+                VerifiedExitArrow = !showBanner,
+                MissingSecondArrow = missingSecondArrow,
+                OnAiToggle = stop.Cancel
+            };
+            var progress = new DailyMaterialFarmProgress { SessionId = session.Id, Phase = DailyMaterialFarmPhase.Battle };
+            var options = new DailyMaterialFarmOptions("苍木道", "地狱三", 2) { Progress = progress };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OfficialScriptExecutor(vision)
+                .FarmDailyMaterialsAsync(session, options, (_, _) => { }, stop.Token));
+            Assert.False(Assert.Single(vision.AiChanges));
+            Assert.Equal(expectedFrame, vision.BattleFrames);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("battle-replay", false)]
+    [InlineData("replay-accepted", false)]
+    [InlineData("replay-loading", false)]
+    [InlineData("replay-loading", true)]
+    public async Task StoppedReplayResumesWithoutCountingTheOldRoundAgain(string stoppedScene, bool afterReplayReturns)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-replay-resume-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构重玩续跑")).Id))!;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var confirmAlreadySent = stoppedScene != "battle-replay";
+            var vision = new MenuVision
+            {
+                State = "battle",
+                FarmMode = "正常",
+                ShowRewardBanner = true,
+                BattleWaveText = "7/7 00:06",
+                ReplayHud = ["7/7 00:06"],
+                ReplayLoadingFrames = 4,
+                ReplayConfirmHoldFrames = stoppedScene == "replay-accepted" ? 2 : 0,
+                OnReplayOpened = confirmAlreadySent ? null : stop.Cancel,
+                OnReplayConfirmed = confirmAlreadySent && !afterReplayReturns ? stop.Cancel : null
+            };
+            var progress = new DailyMaterialFarmProgress { SessionId = session.Id, Phase = DailyMaterialFarmPhase.Battle };
+            var options = new DailyMaterialFarmOptions("天空顶", "地狱四", 2, true) { Progress = progress };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OfficialScriptExecutor(vision)
+                .FarmDailyMaterialsAsync(session, options, (stage, _) =>
+                {
+                    if (afterReplayReturns && stage == "等待天空顶战斗画面加载") stop.Cancel();
+                }, stop.Token));
+            Assert.Equal(1, progress.Completed);
+            Assert.Equal(afterReplayReturns ? DailyMaterialFarmPhase.Battle : DailyMaterialFarmPhase.Replay, progress.Phase);
+            Assert.Equal(stoppedScene, vision.State);
+            Assert.Equal(confirmAlreadySent ? 1 : 0, vision.Replays);
+
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            await new OfficialScriptExecutor(vision).FarmDailyMaterialsAsync(session, options, (_, _) => { }, deadline.Token);
+            Assert.Equal(2, progress.Completed);
+            Assert.Equal(DailyMaterialFarmPhase.Complete, progress.Phase);
+            Assert.Single(vision.Actions, action => action == "重玩关卡");
+            Assert.Single(vision.Actions, action => action == "确定重玩关卡");
+            Assert.Single(vision.Actions, action => action == "退出关卡");
+            Assert.DoesNotContain("寒光市", vision.Actions);
+            Assert.Equal("world", vision.State);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task WindowScriptContinuesWhileConfirmedReplayIsStillLoading()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-window-replay-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var profile = await launcher.CreateProfileAsync("虚构窗口续跑");
+            var session = (await launcher.StartAutomationSessionAsync(profile.Id))!;
+            var vision = new MenuVision
+            {
+                State = "world",
+                FarmMode = "正常",
+                ShowRewardBanner = true,
+                ReplayHud = ["7/7 00:06"],
+                ReplayLoadingFrames = 4
+            };
+            await using var run = new ScriptCoordinator(launcher, new OfficialScriptExecutor(vision));
+            vision.OnReplayConfirmed = run.Stop;
+            var plan = new WindowScriptRequest("虚构材料", "刷取每日材料,天空顶,地狱四,2次")
+                .Compile(new(profile.Id, "虚构窗口续跑", "", HasPresident: true), new(profile.Id, session.Id));
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await run.RunAsync(plan, deadline.Token);
+            Assert.True(run.CanContinue);
+            Assert.Equal("replay-loading", vision.State);
+
+            await run.ContinueAsync(deadline.Token);
+            var result = Assert.Single(run.Updates);
+            Assert.True(result.State == ScriptRunState.Completed, result.Stage);
+            Assert.False(run.CanContinue);
+            Assert.Single(vision.Actions, action => action == "确定重玩关卡");
+            Assert.Single(vision.Actions, action => action == "退出关卡");
+            Assert.Single(vision.Actions, action => action == "寒光市");
+            Assert.Equal("world", vision.State);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData("1/7 00:01")]
     [InlineData("3/7 00:08")]
     [InlineData("7/7 00:06")]
@@ -706,10 +1293,11 @@ public sealed class OfficialScriptExecutorTests
     }
 
     [Theory]
-    [InlineData("日常操作,日常操作复制", "", "日常操作复制")]
-    [InlineData("日常操作", "", "日常操作")]
-    [InlineData("日常操作复制,我的日常", "我的日常", "我的日常")]
-    public async Task DailySelectsThePreferredOrSpecifiedNameAndConfirmsItsFinalCheck(string available, string requested, string expected)
+    [InlineData("日常操作,日常操作复制", "", "日常操作复制", false)]
+    [InlineData("日常操作", "", "日常操作", false)]
+    [InlineData("日常操作复制,我的日常", "我的日常", "我的日常", false)]
+    [InlineData("日常操作", "", "日常操作", true)]
+    public async Task DailySelectsThePreferredOrSpecifiedNameAndConfirmsItsFinalCheck(string available, string requested, string expected, bool splitPrompt)
     {
         var root = Path.Combine(Path.GetTempPath(), "bqtj-fast-daily-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -718,7 +1306,7 @@ public sealed class OfficialScriptExecutorTests
             await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
             await launcher.InitializeAsync();
             var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构快速日常")).Id))!;
-            var vision = new MenuVision { State = "world", FastDaily = true, DailyNames = available.Split(',') };
+            var vision = new MenuVision { State = "world", FastDaily = true, DailyNames = available.Split(','), SplitDailyPrompt = splitPrompt };
             using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             var definition = new ScriptDefinition { Id = "daily", Entry = "daily", Flow = [new() { Id = "daily", Type = "runOfficialDaily", Text = requested }] };
             await new OfficialScriptExecutor(vision).ExecuteAsync(session, definition, new() { SaveNumber = 5 }, SpeedMultiplier.Create(2), (_, _) => { }, cancel.Token);
@@ -809,6 +1397,48 @@ public sealed class OfficialScriptExecutorTests
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
     }
 
+    [Fact]
+    public async Task ExitSaveCollapsesTheDailySidebarBeforeReadingTheCoveredExitButton()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-daily-sidebar-exit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构切档侧栏")).Id))!;
+            var vision = new MenuVision { State = "saved", SaveOnlyMenu = true, SidebarExpanded = true, ExitHiddenBySidebar = true };
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await new OfficialScriptExecutor(vision).ExitSaveAsync(session, (_, _) => { }, stop.Token);
+            Assert.Equal("home", vision.State);
+            Assert.False(vision.SidebarExpanded);
+            Assert.Equal(SidebarExitActions, vision.Actions);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("saved", "关闭系统")]
+    [InlineData("level-result", "关闭评价")]
+    public async Task MaterialEntryRecoversTheVisiblePanelAndSidebar(string screen, string firstAction)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-material-recovery-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构材料恢复")).Id))!;
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            var vision = new MenuVision { State = screen, SidebarExpanded = true, FarmMode = "正常", OnDifficultySelected = cancel.Cancel };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OfficialScriptExecutor(vision)
+                .FarmDailyMaterialsAsync(session, new("天空顶", "地狱四", 1), (_, _) => { }, cancel.Token));
+            Assert.Equal(new[] { firstAction, "收起日常侧栏", "寒光市", "天空顶", "正常", "地狱四" }, vision.Actions);
+            Assert.Equal("battle", vision.State);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -828,6 +1458,32 @@ public sealed class OfficialScriptExecutorTests
             await executor.DismissSystemAsync(session, (_, _) => { }, timeout.Token);
             Assert.Equal("world", vision.State);
             Assert.Equal("关闭系统", Assert.Single(vision.Actions));
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task StoppingWhilePausedStillAccountsForThePauseBeforeSavingPickupTime()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-pause-stop-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构暂停停止账号")).Id))!;
+            var control = new ScriptRunControl();
+            var vision = new MenuVision();
+            using var stop = new CancellationTokenSource();
+            var context = new OfficialScriptExecutor.Context(session, vision, (_, _) => { }, _ => { }, control,
+                Guid.NewGuid(), null, stop.Token);
+            control.Pause();
+            var observing = context.CaptureAsync();
+            await Task.Delay(70);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => observing);
+            Assert.True(context.PausedDuration >= TimeSpan.FromMilliseconds(40), "暂停中停止也必须扣除已经等待的暂停时间。");
+            Assert.Equal(0, vision.ReadCount);
         }
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
     }
@@ -1100,11 +1756,14 @@ public sealed class OfficialScriptExecutorTests
     }
 
     [Theory]
-    [InlineData("capture", "capture")]
-    [InlineData("recognition", "recognition")]
-    [InlineData("controller-connect", "controller-connect")]
-    [InlineData("private-native-detail", "unknown")]
-    public async Task ScriptTracePreservesSafeNativeFailureCodes(string nativeCode, string expected)
+    [InlineData("capture", "capture", "", -1, -1)]
+    [InlineData("recognition", "recognition", "", -1, -1)]
+    [InlineData("controller-connect", "controller-connect", "", -1, -1)]
+    [InlineData("capture-timeout", "capture-timeout", "timing=8004,-1", 8004, -1)]
+    [InlineData("recognition-timeout", "recognition-timeout", "timing=115,8020", 115, 8020)]
+    [InlineData("private-native-detail", "unknown", "timing=private-native-detail,1", -1, -1)]
+    public async Task ScriptTracePreservesSafeNativeFailureCodes(string nativeCode, string expected,
+        string timingField, int captureMs, int recognitionMs)
     {
         var root = Path.Combine(Path.GetTempPath(), "bqtj-trace-failure-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -1114,11 +1773,14 @@ public sealed class OfficialScriptExecutorTests
             await launcher.InitializeAsync();
             var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构诊断失败")).Id))!;
             var trace = new List<ScriptTraceEvent>();
-            var vision = new MenuVision { FailureReads = [1, 2], FailureCode = nativeCode };
+            var vision = new MenuVision { FailureReads = [1, 2], FailureCode = nativeCode, FailureTiming = SharedScriptVision.ParseTiming(timingField) };
             var definition = new ScriptDefinition { Entry = "click", Flow = [new() { Id = "click", Type = "click", X = 125, Y = 25 }] };
             await Assert.ThrowsAsync<InvalidOperationException>(() => new OfficialScriptExecutor(vision, trace: trace.Add)
                 .ExecuteAsync(session, definition, new() { SaveNumber = 5 }, SpeedMultiplier.Create(2), (_, _) => { }, default));
-            Assert.Equal(expected, Assert.Single(trace, entry => entry.Event == "observe-error").Result);
+            var failure = Assert.Single(trace, entry => entry.Event == "observe-error");
+            Assert.Equal(expected, failure.Result);
+            if (captureMs < 0 && recognitionMs < 0) Assert.Null(failure.VisionTiming);
+            else Assert.Equal(new ScriptVisionTiming(captureMs >= 0 ? captureMs : null, recognitionMs >= 0 ? recognitionMs : null), failure.VisionTiming);
             Assert.DoesNotContain("private-native-detail", System.Text.Json.JsonSerializer.Serialize(trace));
         }
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
@@ -1167,6 +1829,53 @@ public sealed class OfficialScriptExecutorTests
             Assert.Equal(Enumerable.Range(1, 8).Select(number => number == 1 ? "123456 lv.99" : "测试档" + number + " lv.99"), saves.Select(save => save.Name));
             Assert.Equal("selection", vision.State);
             Assert.Equal("读取存档", Assert.Single(vision.Actions));
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("未创建", true)]
+    [InlineData("测试档5 lv.99", false)]
+    public async Task FailedSaveEntryChecksTheClickedCardAndReportsTheAccountPause(string name, bool missing)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-missing-save-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构空档账号")).Id))!;
+            var vision = new MenuVision { KeepSelectionAfterClick = true, SelectionName = name };
+            var script = new ScriptDefinition { Entry = "entry", Flow = [new() { Id = "entry", Type = "enterSave", TimeoutSeconds = 1 }] };
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => new OfficialScriptExecutor(vision)
+                .ExecuteAsync(session, script, new() { SaveNumber = 5 }, SpeedMultiplier.Create(2), (_, _) => { }, cancel.Token));
+            Assert.Equal(missing ? "未读取到存档5，请确认存档已创建后继续。" : "存档5未能进入，请检查游戏后继续。", error.Message);
+            Assert.Equal(5, vision.SelectedSave);
+            Assert.Equal(0, vision.NameReadsBeforeSelection);
+            Assert.Equal(1, vision.SaveNameReads);
+            Assert.Equal(FailedEntryActions, vision.Actions);
+            Assert.Equal("selection", vision.State);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task SuccessfulSaveEntryDoesNotReadTheCardName()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bqtj-normal-save-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            await using var launcher = new LauncherModule(new SqliteGameProfileRepository(Path.Combine(root, "fake.db")), new FakeRuntime());
+            await launcher.InitializeAsync();
+            var session = (await launcher.StartAutomationSessionAsync((await launcher.CreateProfileAsync("虚构正常账号")).Id))!;
+            var vision = new MenuVision();
+            var script = new ScriptDefinition { Entry = "entry", Flow = [new() { Id = "entry", Type = "enterSave" }] };
+            await new OfficialScriptExecutor(vision).ExecuteAsync(session, script, new() { SaveNumber = 5 }, SpeedMultiplier.Create(2), (_, _) => { }, default);
+            Assert.Equal("world", vision.State);
+            Assert.Equal(0, vision.SaveNameReads);
         }
         finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(root, true); }
     }
@@ -1246,6 +1955,10 @@ public sealed class OfficialScriptExecutorTests
 
     private sealed class MenuVision : IScriptVision
     {
+        public string ExitResultTitle { get; init; } = "胜利";
+        public bool StartSettingsOnDisplay { get; init; }
+        public int SystemTabSelections { get; private set; }
+        private bool _systemTabSelected;
         public bool BagFull { get; init; }
         public bool GenesFull { get; init; }
         public bool NothingToDismantle { get; init; }
@@ -1272,6 +1985,44 @@ public sealed class OfficialScriptExecutorTests
         public (int X, int Y)? ReplayPoint { get; private set; }
         public (int X, int Y)? ReplayConfirmPoint { get; private set; }
         public int QuotaReads { get; private set; }
+        public bool SupportsBackgroundHover { get; init; }
+        public bool SupportsTextInput { get; init; }
+        private string _helperReturnScene = "world";
+        public string MapQuotaState { get; init; } = "missing";
+        public int MapQuotaReads { get; private set; }
+        public int MapQuotaClears { get; private set; }
+        public int BackgroundBattleQuotaReads { get; private set; }
+        public int LegacyBattleQuotaReads { get; private set; }
+        public int BattleQuotaClears { get; private set; }
+        public string? BattleHoverFailure { get; init; }
+        public Action? OnBattleQuotaRead { get; init; }
+        public Action? OnMapQuotaRead { get; init; }
+        private bool _mapQuotaVisible;
+        public Task HoverInBackgroundAsync(AutomationWindowTarget target, int x, int y, CancellationToken token)
+        {
+            if (State == "battle-system")
+            {
+                Assert.Equal((160, 488), (x, y));
+                BackgroundBattleQuotaReads++; QuotaReads++;
+                if (BattleHoverFailure is not null) throw SharedScriptVision.CreateFailure(BattleHoverFailure);
+                _quotaVisible = QuotaReads >= HoverAppearsAfter;
+                OnBattleQuotaRead?.Invoke();
+                return Task.CompletedTask;
+            }
+            Assert.Equal((676, 444), (x, y));
+            MapQuotaReads++;
+            if (MapQuotaState == "old-host") throw SharedScriptVision.CreateFailure("background-hover-unavailable");
+            if (MapQuotaState == "uncertain") throw SharedScriptVision.CreateFailure("input-uncertain");
+            _mapQuotaVisible = MapQuotaState != "missing";
+            OnMapQuotaRead?.Invoke();
+            return Task.CompletedTask;
+        }
+        public Task ClearBackgroundHoverAsync(AutomationWindowTarget target, CancellationToken token)
+        {
+            if (State == "battle-system") { BattleQuotaClears++; _quotaVisible = false; }
+            else { MapQuotaClears++; _mapQuotaVisible = false; }
+            return Task.CompletedTask;
+        }
         private bool _quotaVisible;
         public Task MovePointerAsync(AutomationWindowTarget target, int x, int y, CancellationToken token)
         {
@@ -1281,8 +2032,8 @@ public sealed class OfficialScriptExecutorTests
                 InventoryHoverPoints.Add((x, y));
                 _inventoryHoverCleared = x == 720 && y == 32;
             }
-            else if (State == "city") { _mapTooltipDismissed = true; MapTooltipDismissals++; }
-            else { QuotaReads++; _quotaVisible = QuotaReads >= HoverAppearsAfter; }
+            else if (State == "city") { _mapTooltipDismissed = true; _mapQuotaVisible = false; MapTooltipDismissals++; }
+            else { LegacyBattleQuotaReads++; QuotaReads++; _quotaVisible = QuotaReads >= HoverAppearsAfter; }
             return Task.CompletedTask;
         }
         public bool MapTooltipCoversTitle { get; init; }
@@ -1296,6 +2047,7 @@ public sealed class OfficialScriptExecutorTests
         public Action? OnFirstRead { get; init; }
         public int[] FailureReads { get; init; } = [];
         public string FailureCode { get; init; } = "vision";
+        public ScriptVisionTiming? FailureTiming { get; init; }
         public int ReadCount { get; private set; }
         public int Releases { get; private set; }
         public string? FarmMode { get; init; }
@@ -1307,21 +2059,42 @@ public sealed class OfficialScriptExecutorTests
         public Action? OnDifficultySelected { get; init; }
         public bool MissingSecondArrow { get; init; }
         public bool HideAllArrows { get; init; }
+        public bool VerifiedExitArrow { get; init; }
         public bool ShowRewardBanner { get; init; }
+        public int RewardBannerAfterFrames { get; init; }
+        public Func<int, string?>? BattleHudOverride { get; init; }
+        public bool ShowRewardOnlyWithAi { get; init; }
+        public int BattleLoadMilliseconds { get; init; }
+        private long _battleEntryAt;
+        private bool BattleLoading => BattleLoadMilliseconds > 0 && _battleEntryAt != 0
+            && Stopwatch.GetElapsedTime(_battleEntryAt).TotalMilliseconds < BattleLoadMilliseconds;
         public string BattleWaveText { get; init; } = "7/7 01:35";
         public string[]? ReplayHud { get; init; }
+        // 模拟原生回执与游戏画面切换之间的空白截图，取消由对应点击触发。
+        public int ReplayLoadingFrames { get; init; }
+        public int ReplayConfirmHoldFrames { get; init; }
+        public Action? OnReplayOpened { get; init; }
+        public Action? OnReplayConfirmed { get; set; }
+        private int _replayConfirmHoldFrames;
+        private int _replayLoadingFrames;
         public int Replays { get; private set; }
         public int ReplayHudReads { get; private set; }
         private string _replayHud = "";
-        public Action? OnThirdBattleFrame { get; init; }
         public int BattleFrames { get; private set; }
         public bool DropWaveDigitAfterClear { get; init; }
         public bool PlayerAtSurveyPoint { get; init; }
         public bool CornerMaterial { get; init; }
         public bool VisibleMaterialDuringRise { get; init; }
+        public bool PartsPile { get; init; }
+        public int BattleSidebarClicksToClose { get; init; }
+        public int BattleSidebarClicks { get; private set; }
         public bool StartAtLeftEdge { get; init; }
         public bool FlickerFirstPickupReview { get; init; }
         public bool ExposeSecondMaterial { get; init; }
+        public bool FirstCalibrationPressDropped { get; init; }
+        public bool FirstCalibrationFrameDelayed { get; init; }
+        private bool _firstCalibrationPressSeen;
+        private int _calibrationFramesUntilMovement;
         public bool HideHealthUntilRight { get; init; }
         public bool SecondMaterialCollected { get; private set; }
         public bool EarlyMaterialCollected { get; private set; }
@@ -1342,17 +2115,23 @@ public sealed class OfficialScriptExecutorTests
         public bool SupportsBattleInput => FarmMode is not null;
         public bool SupportsDiagonalInput => SupportsBattleInput;
         public int IncompleteFrames { get; init; }
+        public bool KeepSelectionAfterClick { get; init; }
+        public string? SelectionName { get; init; }
+        public int SaveNameReads { get; private set; }
+        public int NameReadsBeforeSelection { get; private set; }
         public bool FastDaily { get; init; }
         public string[] DailyNames { get; init; } = ["日常操作复制"];
+        public bool SplitDailyPrompt { get; init; }
         private string _dailyName = "日常操作复制";
-        public bool AiEnabled { get; private set; } = true;
+        public bool AiEnabled { get; set; } = true;
         public List<bool> AiChanges { get; } = [];
+        public Action? OnAiToggle { get; init; }
         public bool SupportsBattleAi => SupportsBattleInput;
         public bool SupportsBattleAiRise => SupportsBattleInput;
         public bool SupportsQuotaCounter => SupportsBattleInput;
         public int CombinedAiRiseCount { get; private set; }
         public Task ToggleBattleAiAsync(AutomationWindowTarget target, CancellationToken token)
-        { AiEnabled = !AiEnabled; AiChanges.Add(AiEnabled); return Task.CompletedTask; }
+        { AiEnabled = !AiEnabled; AiChanges.Add(AiEnabled); OnAiToggle?.Invoke(); return Task.CompletedTask; }
         public Task ToggleBattleAiAndRiseAsync(AutomationWindowTarget target, int milliseconds, CancellationToken token)
         {
             AiEnabled = !AiEnabled; AiChanges.Add(AiEnabled); CombinedAiRiseCount++;
@@ -1362,6 +2141,7 @@ public sealed class OfficialScriptExecutorTests
         public bool SaveOnlyMenu { get; init; }
         public bool HideSystemOnFirstRead { get; init; }
         public bool SidebarExpanded { get; set; }
+        public bool ExitHiddenBySidebar { get; init; }
         public int SidebarCollapseDelayFrames { get; init; }
         private int _sidebarClosing;
         private int _menuFrames;
@@ -1371,6 +2151,7 @@ public sealed class OfficialScriptExecutorTests
         private long _snapshot;
         private long _captured;
         private int _progress;
+        private bool _dailySidebarCollapsed;
         private double _heroOffsetX, _heroOffsetY;
         private bool _battleHudRead;
         public Task BeginAsync(CancellationToken token) => Task.CompletedTask;
@@ -1385,8 +2166,10 @@ public sealed class OfficialScriptExecutorTests
             if (State == "city" && roi == new ScriptRect(350, 150, 550, 400)) MapTitleReads++;
             if (State == "difficulty" && roi == new ScriptRect(250, 170, 450, 325)) DifficultyLabelReads++;
             if (++ReadCount == 1) OnFirstRead?.Invoke();
-            if (FailureReads.Contains(ReadCount)) throw SharedScriptVision.CreateFailure(FailureCode);
+            if (FailureReads.Contains(ReadCount)) throw SharedScriptVision.CreateFailure(FailureCode, FailureTiming);
             if (snapshotId == 0) { _snapshot++; _captured = Stopwatch.GetTimestamp(); }
+            if (State == "replay-accepted" && snapshotId == 0 && _replayConfirmHoldFrames-- == 0) State = "replay-loading";
+            if (State == "replay-loading" && snapshotId == 0 && _replayLoadingFrames-- == 0) State = "battle";
             if (snapshotId == 0 && _sidebarClosing > 0 && --_sidebarClosing == 0) SidebarExpanded = false;
             var lines = new List<ScriptText>();
             if (ExtraOcr is not null) lines.Add(new(ExtraOcr, new(400, 20, 100, 20), 0.99));
@@ -1396,6 +2179,7 @@ public sealed class OfficialScriptExecutorTests
             if (HideSystemOnFirstRead && ReadCount == 1)
                 return Task.FromResult(new ScriptVisionFrame(_snapshot, _captured, lines));
             void Add(string text, ScriptRect box) { if (style == ScriptTextStyle.Green || Intersects(roi, box)) lines.Add(new(text, box, 0.99)); }
+            if (State == "saved" && SidebarExpanded) Add("√日常操作复制23/23", new(796, 171, 111, 14));
             if (style == ScriptTextStyle.Green) Add("保存存档", new(42, 9, 180, 42));
             else if (State == "home") Add("读取存档", new(410, 550, 100, 25));
             else if (State == "selection")
@@ -1406,7 +2190,9 @@ public sealed class OfficialScriptExecutorTests
                     var row = (roi.Y - 198) / 61;
                     var number = row * 2 + (roi.X > 400 ? 2 : 1);
                     if (style != ScriptTextStyle.SaveName) Add("角色通关", new(roi.X + 130, roi.Y, 44, 12));
-                    Add((number == 1 ? "123456" : "测试档" + number) + " 1v.99", new(roi.X + 5, roi.Y + 8, 110, 12));
+                    if (style == ScriptTextStyle.SaveName) { SaveNameReads++; if (SelectedSave == 0) NameReadsBeforeSelection++; }
+                    var name = SelectionName ?? (number == 1 ? "123456" : "测试档" + number) + " 1v.99";
+                    if (name.Length > 0) Add(name, new(roi.X + 5, roi.Y + 8, 110, 12));
                     if (style != ScriptTextStyle.SaveName) Add("2026-01-01 12:00:00", new(roi.X + 5, roi.Y + 30, 130, 8));
                 }
             }
@@ -1418,6 +2204,12 @@ public sealed class OfficialScriptExecutorTests
             }
             else if (State == "city")
             {
+                if (SupportsTextInput) Add("助理", new(100, 45, 50, 24));
+                if (_mapQuotaVisible)
+                {
+                    Add("冷冻宝石 (208/208)", new(412, 332, 140, 20));
+                    Add(MapQuotaState == "partial" ? "冥王图鉴 (3/28)" : "冥王图鉴 (28/28)", new(412, 366, 140, 20));
+                }
                 if (!MapTooltipCoversTitle || _mapTooltipDismissed) Add("天空顶", new(640, 430, 60, 20));
                 else Add("正常模式", new(410, 295, 100, 20));
             }
@@ -1432,11 +2224,14 @@ public sealed class OfficialScriptExecutorTests
             }
             else if (State == "battle")
             {
+                if (BattleLoading) return Task.FromResult(new ScriptVisionFrame(_snapshot, _captured, lines));
                 if (BagFull && !BagTidied) Add("满", new(65, 524, 25, 25));
                 if (Replays > 0 && snapshotId == 0 && roi == new ScriptRect(800, 0, 150, 75))
                     _replayHud = ReplayHud![Math.Min(ReplayHudReads++, ReplayHud.Length - 1)];
-                Add(Replays > 0 ? _replayHud : DropWaveDigitAfterClear && BattleFrames > 0 ? WaveAfterClear : BattleWaveText, new(830, 12, 90, 15));
-                if (ShowRewardBanner) Add("通关抽奖获得", new(280, 17, 75, 17));
+                var wave = BattleHudOverride?.Invoke(BattleFrames) ?? (Replays > 0 ? _replayHud : DropWaveDigitAfterClear && BattleFrames > 0 ? WaveAfterClear : BattleWaveText);
+                Add(wave, new(830, 12, 90, 15));
+                if (ShowRewardBanner && BattleFrames >= RewardBannerAfterFrames && (!ShowRewardOnlyWithAi || AiEnabled))
+                    Add("通关抽奖获得", new(280, 17, 75, 17));
             }
             else if (State.StartsWith("inventory-", StringComparison.Ordinal))
             {
@@ -1469,6 +2264,12 @@ public sealed class OfficialScriptExecutorTests
                     Add("确定", new(458, 305, 35, 24));
                 }
             }
+            else if (State == "battle-display")
+            {
+                Add("系统", new(453, 35, 38, 22)); Add("系统", new(262, 69, 33, 22));
+                Add("显示", new(356, 67, 36, 24)); Add("声音", new(451, 68, 32, 22));
+                Add("按键", new(547, 71, 32, 19)); Add("其他", new(642, 70, 32, 19));
+            }
             else if (State == "battle-system")
             {
                 // 故意不提供灰色“退出存档”，关卡菜单应以可用的重玩/退出项确认。
@@ -1485,7 +2286,7 @@ public sealed class OfficialScriptExecutorTests
                         if (style == ScriptTextStyle.QuotaCounter)
                         {
                             CounterSnapshots.Add(snapshotId);
-                            Add("(3/27]", new(175, 557, 55, 15));
+                            Add(QuotaFull ? "(27/27]" : "(3/27]", new(175, 557, 55, 15));
                         }
                     }
                     else Add(QuotaFull ? "冥王图鉴 27/27" : "冥王图鉴 3/27", new(100, 555, 140, 20));
@@ -1495,16 +2296,17 @@ public sealed class OfficialScriptExecutorTests
             {
                 Add("是否退出关卡", new(300, 180, 200, 30)); Add("确定", new(380, 300, 60, 30));
             }
-            else if (State == "battle-replay")
+            else if (State is "battle-replay" or "replay-accepted")
             {
                 Add("是否重玩关卡", new(300, 180, 200, 30)); Add("确定", new(380, 300, 60, 30));
             }
             else if (State == "level-result")
             {
-                Add("胜利", new(457, 57, 35, 20)); Add("综合评分：5星", new(427, 176, 92, 18));
+                Add(ExitResultTitle, new(457, 57, 35, 20)); Add("综合评分：5星", new(427, 176, 92, 18));
             }
             else if (State == "assistant")
             {
+                if (SupportsTextInput) Add("助理", new(455, 14, 35, 20));
                 for (var i = 0; i < DailyNames.Length; i++) Add(DailyNames[i], new(130, 180 + i * 35, 140, 24));
             }
             else if (State == "selected")
@@ -1513,21 +2315,28 @@ public sealed class OfficialScriptExecutorTests
             }
             else if (State == "prompt")
             {
-                Add("是否开始运行《" + _dailyName + "》？", new(290, 180, 380, 40)); Add("确定", new(350, 300, 60, 30));
+                // 实机白色提示与绿色名称会被OCR拆成同一行的两个片段。
+                if (SplitDailyPrompt)
+                {
+                    Add("是否开始运行", new(391, 195, 85, 16));
+                    Add(_dailyName + "？", new(470, 196, 84, 15));
+                }
+                else Add("是否开始运行《" + _dailyName + "》？", new(290, 180, 380, 40));
+                Add("确定", new(350, 300, 60, 30));
             }
             else if (State is "running" or "saved")
             {
-                if (roi == new ScriptRect(759, 154, 182, 420))
+                if (roi == new ScriptRect(759, 154, 182, 420) && !_dailySidebarCollapsed)
                 {
                     _progress++;
                     // 首次截图可能已经到22/23，只剩官方脚本等待保存冷却，然后直接完成。
                     var done = FastDaily ? _progress == 1 ? 22 : 23 : _progress < 3 ? _progress - 1 : 23;
-                    Add("√" + _dailyName + done + "/23", new(786, 170, 122, 17));
+                    Add((SplitDailyPrompt ? "w" : "√") + _dailyName + done + "/23", new(786, 170, 122, 17));
                     // 实际完成画面末行在侧栏视口外，只能看到标题23/23及左侧绿勾。
                     if (done == 23) State = "saved";
                 }
                 // 城镇现场按钮在系统菜单右下角，旧ROI的右边界760恰好将它排除。
-                else if (SaveOnlyMenu)
+                else if (SaveOnlyMenu && (!ExitHiddenBySidebar || SidebarExpanded))
                 {
                     Add("系统", new(455, 38, 40, 20)); Add("保存存档", new(420, 225, 100, 25));
                     Add("单人模式", new(420, 275, 100, 25));
@@ -1547,6 +2356,11 @@ public sealed class OfficialScriptExecutorTests
             using (var graphics = Graphics.FromImage(bitmap))
             {
                 graphics.Clear(Color.Black);
+                if (State == "city" && _mapQuotaVisible && MapQuotaState != "blue")
+                {
+                    graphics.FillRectangle(Brushes.Lime, 412, 332, 140, 20);
+                    graphics.FillRectangle(Brushes.Lime, 412, 366, 140, 20);
+                }
                 if (State.StartsWith("inventory-", StringComparison.Ordinal))
                 {
                     var confirmation = State.EndsWith("-confirm", StringComparison.Ordinal)
@@ -1561,8 +2375,10 @@ public sealed class OfficialScriptExecutorTests
                 }
                 if (State == "battle-system" && _quotaVisible && QuotaFull)
                 { graphics.FillRectangle(Brushes.Lime, 100, 525, 140, 20); graphics.FillRectangle(Brushes.Lime, 100, 555, 140, 20); }
-                if (State == "battle")
+                if (State == "replay-accepted" || State == "battle" && !BattleLoading)
                 {
+                    // 第一张按键后截图仍显示原位置，下一张才呈现同一次输入的实际位移。
+                    if (_calibrationFramesUntilMovement > 0 && --_calibrationFramesUntilMovement == 0) Move('S', 50);
                     graphics.Clear(Color.FromArgb(15, 23, 90));
                     graphics.FillRectangle(Brushes.Orange, 60, 10, 130, 10);
                     if (AiEnabled) graphics.FillRectangle(Brushes.Lime, 8, 8, 6, 10);
@@ -1571,22 +2387,36 @@ public sealed class OfficialScriptExecutorTests
                     if (!AiEnabled && ++_offFrames == 2) OnInitialSweepObservation?.Invoke();
                     if (RoundTenHasMaterial && Replays >= 9)
                     {
-                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "guard-gem.png"));
+                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "maps", "sky-top", "guard-gem.png"));
                         graphics.DrawImageUnscaled(material, 350, 250);
                     }
                     if (CornerMaterial && !CornerMaterialCollected)
                     {
-                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "guard-gem.png"));
+                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "maps", "sky-top", "guard-gem.png"));
                         graphics.DrawImageUnscaled(material, 838, 45);
                     }
                     if (VisibleMaterialDuringRise && !EarlyMaterialCollected && !(FlickerFirstPickupReview && _offFrames is 3 or 4))
                     {
-                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "hades-codex.png"));
+                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "maps", "sky-top", "hades-codex.png"));
                         graphics.DrawImageUnscaled(material, 480, 160);
+                    }
+                    // 侧栏故意不给OCR文字；首击不生效时，须再次看到箭头才允许发第二击。
+                    if (BattleSidebarClicks < BattleSidebarClicksToClose)
+                    {
+                        using var sidebar = new Bitmap(Path.Combine(AppContext.BaseDirectory, "Fixtures", "sky-top-sidebar-expanded.png"));
+                        graphics.DrawImage(sidebar, new Rectangle(768, 165, sidebar.Width, sidebar.Height),
+                            0, 0, sidebar.Width, sidebar.Height, GraphicsUnit.Pixel);
+                    }
+                    else if (PartsPile)
+                    {
+                        using var gun = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "shared", "weapon-gun-battle.png"));
+                        graphics.DrawImageUnscaled(gun, 470, 220);
+                        graphics.DrawImageUnscaled(gun, 535, 220);
+                        graphics.DrawImageUnscaled(gun, 600, 220);
                     }
                     if (ExposeSecondMaterial && EarlyMaterialCollected && !SecondMaterialCollected)
                     {
-                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "hades-codex.png"));
+                        using var material = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "maps", "sky-top", "hades-codex.png"));
                         graphics.DrawImageUnscaled(material, 650, 240);
                     }
                     if (DropWaveDigitAfterClear && (!HidePickupHealth || AiEnabled)
@@ -1598,8 +2428,8 @@ public sealed class OfficialScriptExecutorTests
                             (float)((PlayerAtSurveyPoint ? 100 : 250) + _heroOffsetY), 40, 3);
                         if (PlayerAtSurveyPoint)
                         {
-                            using var first = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "offhand-moon-spike.png"));
-                            using var second = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "offhand-butcher.png"));
+                            using var first = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "shared", "offhand-moon-spike.png"));
+                            using var second = new Bitmap(Path.Combine(SkyTopDropVision.ResourceDirectory, "shared", "offhand-butcher.png"));
                             graphics.DrawImageUnscaled(first, 360, 200); graphics.DrawImageUnscaled(second, 430, 200);
                         }
                     }
@@ -1614,10 +2444,18 @@ public sealed class OfficialScriptExecutorTests
                     if (!HideAllArrows && (!MissingSecondArrow || BattleFrames != 2))
                     {
                         using var gold = new SolidBrush(Color.FromArgb(230, 160, 10));
-                        graphics.FillRectangle(gold, 650, 310, 25, 16);
-                        for (var offset = 0; offset < 25; offset++) graphics.FillRectangle(gold, 674 + offset, 298 + offset / 2, 1, 40 - offset * 3 / 2);
+                        if (VerifiedExitArrow)
+                        {
+                            using var outline = new SolidBrush(Color.FromArgb(220, 200, 160));
+                            graphics.FillRectangle(outline, 548, 250, 1, 40);
+                            for (var row = 0; row < 40; row++) graphics.FillRectangle(gold, 550, 250 + row, 40 - Math.Abs(row - 20), 1);
+                        }
+                        else
+                        {
+                            graphics.FillRectangle(gold, 650, 310, 25, 16);
+                            for (var offset = 0; offset < 25; offset++) graphics.FillRectangle(gold, 674 + offset, 298 + offset / 2, 1, 40 - offset * 3 / 2);
+                        }
                     }
-                    if (BattleFrames == 3) OnThirdBattleFrame?.Invoke();
                 }
                 else if (roi.Width == 950 && ++_menuFrames > IncompleteFrames)
                 {
@@ -1651,43 +2489,67 @@ public sealed class OfficialScriptExecutorTests
             {
                 case "home": Actions.Add("读取存档"); State = "selection"; break;
                 case "selection":
-                    SelectedSave = (y - 218) / 61 * 2 + (x > 480 ? 2 : 1); Actions.Add("存档" + SelectedSave); State = "world"; break;
+                    SelectedSave = (y - 218) / 61 * 2 + (x > 480 ? 2 : 1); Actions.Add("存档" + SelectedSave); State = KeepSelectionAfterClick ? "selection" : "world"; break;
                 case "world":
                     if (SidebarExpanded && x == 937 && y == 178)
                     {
                         Actions.Add("收起日常侧栏"); _sidebarClosing = SidebarCollapseDelayFrames;
                         if (_sidebarClosing == 0) SidebarExpanded = false;
                     }
-                    else if (FarmMode is not null) { Actions.Add("寒光市"); State = "city"; }
+                    else if (FarmMode is not null && (!SupportsTextInput || y >= 100)) { Actions.Add("寒光市"); State = "city"; }
                     else if (x == 742 && y == 565) { Actions.Add("系统"); State = "saved"; }
                     else { Actions.Add("助理"); State = "assistant"; }
                     break;
-                case "city": LevelClick = (x, y); Actions.Add("天空顶"); State = "mode"; break;
+                case "city":
+                    if (SupportsTextInput && x < 200 && y < 70) { _helperReturnScene = "city"; Actions.Add("助理"); State = "assistant"; break; }
+                    LevelClick = (x, y); Actions.Add("天空顶"); State = "mode"; break;
                 case "mode":
                     Actions.Add(FarmMode!);
                     if (!IgnoreFirstModeClick || ++_modeClicks > 1) State = "difficulty";
                     break;
-                case "difficulty": DifficultyClick = (x, y); Actions.Add("地狱四"); State = "battle"; OnDifficultySelected?.Invoke(); break;
+                case "difficulty":
+                    DifficultyClick = (x, y); Actions.Add("地狱四"); State = "battle";
+                    _battleEntryAt = Stopwatch.GetTimestamp(); OnDifficultySelected?.Invoke(); break;
                 case "battle":
+                    if ((x, y) == (937, 178))
+                    {
+                        if (BattleSidebarClicks >= BattleSidebarClicksToClose) throw new InvalidOperationException("侧栏已收起，不能重复点击");
+                        BattleSidebarClicks++;
+                        break;
+                    }
                     if (BagFull && !BagTidied && x == 80 && y == 575)
                     { InventoryActions.Add("打开背包"); State = "inventory-genes"; break; }
                     if (x != 29 || y != 574) throw new InvalidOperationException("战后必须点关卡齿轮，不能点城镇位置");
-                    Actions.Add("关卡系统"); State = "battle-system"; OnBattleSystemOpened?.Invoke(); break;
-                case "assistant": _dailyName = DailyNames[(y - 180) / 35]; Actions.Add(_dailyName); State = "selected"; break;
+                    Actions.Add("关卡系统"); State = StartSettingsOnDisplay && !_systemTabSelected ? "battle-display" : "battle-system"; OnBattleSystemOpened?.Invoke(); break;
+                case "assistant":
+                    if (SupportsTextInput && (x, y) == (872, 27)) { Actions.Add("关闭助理"); State = _helperReturnScene; break; }
+                    _dailyName = DailyNames[(y - 180) / 35]; Actions.Add(_dailyName); State = "selected"; break;
+                case "battle-display":
+                    if ((x, y) != (280, 80)) throw new InvalidOperationException("先选择系统页签才能重玩或退出");
+                    SystemTabSelections++; _systemTabSelected = true; State = "battle-system"; break;
                 case "battle-system":
                     if (x == 825 && y == 44) { Actions.Add("关闭关卡系统"); State = "battle"; _quotaVisible = false; }
-                    else if (ReplayHud is not null && y is >= 295 and <= 325) { ReplayPoint = (x, y); Actions.Add("重玩关卡"); State = "battle-replay"; }
+                    else if (ReplayHud is not null && y is >= 295 and <= 325)
+                    { ReplayPoint = (x, y); Actions.Add("重玩关卡"); State = "battle-replay"; OnReplayOpened?.Invoke(); }
                     else { Actions.Add("退出关卡"); State = "battle-exit"; }
                     break;
-                case "battle-replay": ReplayConfirmPoint = (x, y); Actions.Add("确定重玩关卡"); Replays++; _heroOffsetX = _heroOffsetY = 0; State = "battle"; break;
+                case "battle-replay":
+                    Assert.Equal((420, 315), (x, y));
+                    ReplayConfirmPoint = (x, y); Actions.Add("确定重玩关卡"); Replays++; _heroOffsetX = _heroOffsetY = 0;
+                    _replayLoadingFrames = ReplayLoadingFrames;
+                    _replayConfirmHoldFrames = ReplayConfirmHoldFrames;
+                    State = ReplayConfirmHoldFrames > 0 ? "replay-accepted" : ReplayLoadingFrames > 0 ? "replay-loading" : "battle";
+                    OnReplayConfirmed?.Invoke(); break;
+                case "replay-accepted": throw new InvalidOperationException("确认已发送，不应再次点击旧弹框。");
                 case "battle-exit": Actions.Add("确定退出关卡"); State = "level-result"; break;
                 case "level-result":
                     if (x != 691 || y != 60) throw new InvalidOperationException("只关闭已识别的评价右上角");
                     Actions.Add("关闭评价"); State = "world"; break;
                 case "selected": Actions.Add("运行"); State = "prompt"; break;
-                case "prompt": Actions.Add("确定运行"); State = "running"; break;
+                case "prompt": Actions.Add("确定运行"); _dailySidebarCollapsed = false; State = "running"; break;
                 case "saved":
-                    if (x == 825 && y == 44) { Actions.Add("关闭系统"); State = "world"; }
+                    if (x == 937 && y == 178) { Actions.Add("收起日常侧栏"); SidebarExpanded = false; _dailySidebarCollapsed = true; }
+                    else if (x == 825 && y == 44) { Actions.Add("关闭系统"); State = _helperReturnScene; }
                     else { Actions.Add("退出存档"); State = "exit"; }
                     break;
                 case "exit": Actions.Add("确定退出"); State = "home"; break;
@@ -1712,7 +2574,16 @@ public sealed class OfficialScriptExecutorTests
             return Task.CompletedTask;
         }
         public Task HoldKeyAsync(AutomationWindowTarget target, char key, int milliseconds, CancellationToken token)
-        { Move(key, milliseconds); return RecordMovement(key, milliseconds, token); }
+        {
+            if (!_firstCalibrationPressSeen && key == 'S' && milliseconds == 50)
+            {
+                _firstCalibrationPressSeen = true;
+                if (FirstCalibrationFrameDelayed) _calibrationFramesUntilMovement = 2;
+                if (FirstCalibrationFrameDelayed || FirstCalibrationPressDropped) return RecordMovement(key, milliseconds, token);
+            }
+            Move(key, milliseconds);
+            return RecordMovement(key, milliseconds, token);
+        }
         public Task HoldKeysAsync(AutomationWindowTarget target, char first, char second, int milliseconds, CancellationToken token)
         { Move(first, milliseconds, second); return RecordMovement(first, milliseconds, token); }
         private void Move(char key, int milliseconds, char? second = null)

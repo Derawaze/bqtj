@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <MaaFramework/MaaAPI.h>
+#include "../FlashHost/background_pointer_protocol.h"
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -10,6 +11,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+using namespace std;
 
 /* 独立x64视觉进程：一个OCR资源、串行识别请求、各窗口独立截图缓存。
  * 只接受父进程给出的目标，不枚举桌面、不激活窗口、不移动系统光标。 */
@@ -48,15 +51,25 @@ static std::vector<unsigned char> unhex(const std::string& text) {
     return result;
 }
 // 异步状态失败保留所属阶段，不能把连接、截图、识别统一抹成vision。
-template<class Status> static void wait_done(Status status, const char* failure) {
+template<class Status> static void wait_done(Status status, const char* failure, const char* timeout = "vision-timeout") {
     auto start = GetTickCount64();
     for (;;) {
         auto state = status();
         if (state == MaaStatus_Succeeded) return;
         if (state != MaaStatus_Pending && state != MaaStatus_Running) throw std::runtime_error(failure);
-        if (GetTickCount64() - start > 8000) throw std::runtime_error("vision-timeout");
+        if (GetTickCount64() - start > 8000) throw std::runtime_error(timeout);
         Sleep(20);
     }
+}
+// 在正常返回和抛错时都记录阶段耗时；-1 表示该请求没有执行这一阶段。
+struct PhaseTimer {
+    long long& elapsed;
+    ULONGLONG start = GetTickCount64();
+    ~PhaseTimer() { elapsed = static_cast<long long>(GetTickCount64() - start); }
+};
+
+static void append_timing(long long capture_ms, long long recognition_ms) {
+    if (capture_ms >= 0 || recognition_ms >= 0) std::cout << " timing=" << capture_ms << "," << recognition_ms;
 }
 struct Image {
     MaaImageBuffer* value = api.MaaImageBufferCreate();
@@ -73,7 +86,32 @@ struct Target {
     // 仅在紧随悬停的新截图期间续发本窗口消息；短租期结束或其他输入立即清除，不占用系统鼠标。
     POINT hover = {};
     ULONGLONG hover_until = 0;
+    bool local_hover = false;
+    bool hover_capture_pending = false;
 };
+
+/* 找到本Flash所属的原生宿主，不向WPF根窗口或其他账号发送短期鼠标坐标。 */
+static bool host_hover(HWND window, const Target& target, bool clear = false) {
+    HWND host = GetParent(window); wchar_t name[128];
+    while (host) {
+        DWORD owner = 0; GetWindowThreadProcessId(host, &owner);
+        if (owner == target.pid && GetClassNameW(host, name, 128) && std::wstring(name) == L"BqtjNativeFlashHost") break;
+        host = GetParent(host);
+    }
+    if (!host) return false;
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(host, RegisterWindowMessageW(BQTJ_BACKGROUND_POINTER_MESSAGE),
+        clear ? 0 : (WPARAM)window, clear ? 0 : MAKELPARAM(target.hover.x, target.hover.y),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result)) throw std::runtime_error("input-uncertain");
+    return result == 1;
+}
+
+static void stop_hover(HWND window, Target& target) {
+    target.hover_until = 0;
+    target.hover_capture_pending = false;
+    if (target.local_hover && IsWindow(window)) host_hover(window, target, true);
+    target.local_hover = false;
+}
 /* 所有输入前都核对Flash子窗口及容器归属；不可见时由上层暂停，不让Maa恢复最小化窗口。 */
 static void validate(HWND window, DWORD pid, DWORD container, bool visible = true) {
     wchar_t name[128];
@@ -91,7 +129,13 @@ static void validate(HWND window, DWORD pid, DWORD container, bool visible = tru
 
 /* Flash可能在真实鼠标离开时收起弹层；截图前及异步截图等待中维持刚请求的后台悬停。 */
 static void refresh_hover(HWND window, Target& target) {
-    if (GetTickCount64() >= target.hover_until) return;
+    // 多账号识别会排队；首次实际截图前仍须续租，不能把排队耗时算成悬停失效。
+    if (!target.hover_capture_pending && GetTickCount64() >= target.hover_until) return;
+    if (target.local_hover) {
+        if (!host_hover(window, target)) throw std::runtime_error("background-hover-unavailable");
+        target.hover_until = GetTickCount64() + 1000;
+        return;
+    }
     DWORD_PTR result;
     if (!SendMessageTimeoutW(window, WM_MOUSEMOVE, 0, MAKELPARAM(target.hover.x, target.hover.y),
         SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result)) throw std::runtime_error("input-uncertain");
@@ -101,7 +145,7 @@ static std::string recognize(MaaResource* resource, MaaTasker* tasker, Image& im
     api.MaaTaskerClearCache(tasker);
     auto id = api.MaaTaskerPostRecognition(tasker, algorithm, params.c_str(), image.value);
     if (!id) throw std::runtime_error("recognition");
-    wait_done([&] { return api.MaaTaskerStatus(tasker, id); }, "recognition");
+    wait_done([&] { return api.MaaTaskerStatus(tasker, id); }, "recognition", "recognition-timeout");
     Text entry, name, detail;
     MaaNodeId nodes[16]; MaaSize count = 16; MaaStatus status;
     MaaRecoId reco; MaaActId action; MaaBool completed, hit; MaaRect box;
@@ -155,17 +199,54 @@ int wmain(int argc, wchar_t** argv) {
             DWORD pid = 0, container = 0; int x = 0, y = 0, width = 0, height = 0;
             input >> operation >> id >> pid >> container >> handle >> x >> y >> width >> height >> snapshot;
             HWND window = (HWND)(intptr_t)handle;
+            long long capture_ms = -1, recognition_ms = -1;
             try {
                 if (!input || !id) throw std::runtime_error("protocol");
-                if (operation == "release") {
+                if (operation == "release" || operation == "hover-end") {
                     auto found = targets.find(window);
-                    if (found != targets.end()) { api.MaaControllerDestroy(found->second.controller); targets.erase(found); }
+                    if (found != targets.end()) {
+                        stop_hover(window, found->second);
+                        if (operation == "release") {
+                            if (found->second.controller) api.MaaControllerDestroy(found->second.controller);
+                            targets.erase(found);
+                        }
+                    }
                     std::cout << "reply " << id << " ok 0 7B7D\n" << std::flush;
                     continue;
                 }
                 validate(window, pid, container);
+                if (operation == "text") {
+                    // 只向已验证的Flash子窗口发送字符，不调用SendInput或使用全局剪贴板。
+                    std::string encoded; input >> encoded;
+                    auto bytes = unhex(encoded);
+                    if (bytes.empty() || bytes.size() > 4096) throw std::runtime_error("protocol");
+                    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)bytes.data(), (int)bytes.size(), nullptr, 0);
+                    if (!length) throw std::runtime_error("protocol");
+                    std::wstring text(length, 0);
+                    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)bytes.data(), (int)bytes.size(), text.data(), length);
+                    if (auto found = targets.find(window); found != targets.end()) stop_hover(window, found->second);
+                    DWORD_PTR result;
+                    for (size_t at = 0; at < text.size(); ++at) {
+                        wchar_t character = text[at];
+                        if (character == L'\r' && at + 1 < text.size() && text[at + 1] == L'\n') continue;
+                        if (character == L'\n') character = L'\r';
+                        if (character == L'\b' || character == L'\r') {
+                            // 退格清除新建默认标题，回车插入脚本行；均定向发送，不模拟全局键盘。
+                            auto key = character == L'\b' ? VK_BACK : VK_RETURN;
+                            auto scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
+                            if (!SendMessageTimeoutW(window, WM_KEYDOWN, key, 1 | (scan << 16), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result)
+                                || !SendMessageTimeoutW(window, WM_KEYUP, key, 1 | (scan << 16) | (1LL << 30) | (1LL << 31), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result))
+                                throw std::runtime_error("input-uncertain");
+                            continue;
+                        }
+                        if (!SendMessageTimeoutW(window, WM_CHAR, character, 1, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result))
+                            throw std::runtime_error("input-uncertain");
+                    }
+                    std::cout << "reply " << id << " ok 0 7B7D\n" << std::flush;
+                    continue;
+                }
                 if (operation == "key" || operation == "keys" || operation == "battle-ai" || operation == "battle-ai-rise") {
-                    if (auto found = targets.find(window); found != targets.end()) found->second.hover_until = 0;
+                    if (auto found = targets.find(window); found != targets.end()) stop_hover(window, found->second);
                     // N仅属于具名AI开关，不扩大通用走位接口的按键范围。
                     bool battle_ai = operation == "battle-ai";
                     bool rising = operation == "battle-ai-rise";
@@ -181,7 +262,7 @@ int wmain(int argc, wchar_t** argv) {
                         LPARAM flags = 1 | (scan << 16);
                         if (up) flags |= (1LL << 30) | (1LL << 31);
                         return SendMessageTimeoutW(window, up ? WM_KEYUP : WM_KEYDOWN, (WPARAM)key, flags,
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result) != 0;
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result) != 0;
                     };
                     // 任一按下/校验失败也释放两键，不能因第二键失败留下第一键持续移动。
                     auto release_one = [&](int i) { if (!held[i]) return true; if (!send_key(keys[i], true)) return false; held[i] = false; return true; };
@@ -197,21 +278,32 @@ int wmain(int argc, wchar_t** argv) {
                     std::cout << "reply " << id << " ok 0 7B7D\n" << std::flush;
                     continue;
                 }
-                if (operation == "click" || operation == "hover") {
+                if (operation == "click" || operation == "hover" || operation == "hover-background") {
                     if (x < 0 || y < 0 || x >= 950 || y >= 600) throw std::runtime_error("coordinates");
                     LPARAM coordinates = MAKELPARAM(x, y); DWORD_PTR result;
                     auto send = [&](UINT message, WPARAM buttons) {
                         if (!SendMessageTimeoutW(window, message, buttons, coordinates, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result))
                             throw std::runtime_error("input-uncertain");
                     };
-                    send(WM_MOUSEMOVE, 0);
-                    if (operation == "hover") {
+                    if (operation != "click") {
                         auto& target = targets[window];
+                        if (target.pid && (target.pid != pid || target.container != container)) throw std::runtime_error("target-changed");
+                        target.pid = pid; target.container = container;
                         target.hover = {x, y}; target.hover_until = GetTickCount64() + 1000;
+                        target.local_hover = host_hover(window, target);
+                        target.hover_capture_pending = target.local_hover;
+                        if (!target.local_hover) {
+                            if (operation == "hover-background") {
+                                target.hover_until = 0;
+                                throw std::runtime_error("background-hover-unavailable");
+                            }
+                            send(WM_MOUSEMOVE, 0);
+                        }
                         std::cout << "reply " << id << " ok 0 7B7D\n" << std::flush;
                         continue;
                     }
-                    if (auto found = targets.find(window); found != targets.end()) found->second.hover_until = 0;
+                    if (auto found = targets.find(window); found != targets.end()) stop_hover(window, found->second);
+                    send(WM_MOUSEMOVE, 0);
                     try { send(WM_LBUTTONDOWN, MK_LBUTTON); Sleep(50); }
                     catch (...) { validate(window, pid, container, false); SendMessageTimeoutW(window, WM_LBUTTONUP, 0, coordinates, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result); throw; }
                     validate(window, pid, container, false);
@@ -228,13 +320,15 @@ int wmain(int argc, wchar_t** argv) {
                     if (!target.controller || !api.MaaControllerSetOption(target.controller, (MaaCtrlOption)3, &raw, 1))
                         throw std::runtime_error("capture");
                     auto connect = api.MaaControllerPostConnection(target.controller);
-                    wait_done([&] { return api.MaaControllerStatus(target.controller, connect); }, "controller-connect");
+                    wait_done([&] { return api.MaaControllerStatus(target.controller, connect); }, "controller-connect", "controller-connect-timeout");
                 }
                 if (target.pid != pid || target.container != container) throw std::runtime_error("target-changed");
                 if (!snapshot) {
+                    PhaseTimer timer{capture_ms};
                     refresh_hover(window, target);
                     auto capture = api.MaaControllerPostScreencap(target.controller);
-                    wait_done([&] { refresh_hover(window, target); return api.MaaControllerStatus(target.controller, capture); }, "capture");
+                    wait_done([&] { refresh_hover(window, target); return api.MaaControllerStatus(target.controller, capture); }, "capture", "capture-timeout");
+                    target.hover_capture_pending = false;
                     target.snapshot = id; target.captured = timestamp();
                 } else if (snapshot != target.snapshot) throw std::runtime_error("snapshot");
                 validate(window, pid, container);
@@ -249,6 +343,7 @@ int wmain(int argc, wchar_t** argv) {
                 std::string detail = "{}", extra;
                 if (operation == "pixels") extra = hex(pixels.data(), pixels.size());
                 else {
+                    PhaseTimer timer{recognition_ms};
                     Image crop;
                     if (operation == "green" || operation == "save-name" || operation == "quota-counter") {
                         const int mask_scale = operation == "save-name" ? 1 : 3;
@@ -307,17 +402,24 @@ int wmain(int argc, wchar_t** argv) {
                 std::cout << "reply " << id << " ok " << target.captured << " "
                     << hex((const unsigned char*)detail.data(), detail.size());
                 if (!extra.empty()) std::cout << " " << extra;
+                append_timing(capture_ms, recognition_ms);
                 std::cout << "\n" << std::flush;
             } catch (const std::exception& error) {
-                /* 仅返回固定错误码，不输出OCR正文、路径或账号信息。 */
-                std::cout << "reply " << id << " error " << error.what() << "\n" << std::flush;
+                /* 错误回执只含代码和已执行阶段的耗时。 */
+                std::cout << "reply " << id << " error " << error.what();
+                append_timing(capture_ms, recognition_ms);
+                std::cout << "\n" << std::flush;
             }
         }
     } catch (const std::exception&) {
         if (protocol_output >= 0) { _dup2(protocol_output, _fileno(stdout)); _close(protocol_output); }
         std::cout << "error component\n" << std::flush;
     }
-    for (auto& pair : targets) if (pair.second.controller) api.MaaControllerDestroy(pair.second.controller);
+    for (auto& pair : targets) {
+        // 正常结束也归还宿主坐标；宿主已退出时由短租期收尾，不影响其他目标释放。
+        try { stop_hover(pair.first, pair.second); } catch (const std::exception&) { }
+        if (pair.second.controller) api.MaaControllerDestroy(pair.second.controller);
+    }
     if (tasker) api.MaaTaskerDestroy(tasker);
     if (resource) api.MaaResourceDestroy(resource);
     FreeLibrary(library);

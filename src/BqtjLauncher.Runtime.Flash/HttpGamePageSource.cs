@@ -84,9 +84,9 @@ public static class GamePageDefaults
     public static Uri SourcePageUri { get; } = new("https://www.4399.com/flash/130396.htm");
 
     /// <summary>
-    /// 解析全部失败时使用的兜底入口（当前为 v3690g）。它只在离线或平台改版时生效，
-    /// 正常运行时会由官方页解析结果覆盖。
+    /// 官网读取失败且没有有效缓存时使用的兜底入口。v3740aa 已确认可访问。
+    /// 正常启动优先采用官网解析结果。
     /// </summary>
     public static Uri PinnedGamePageUri { get; } =
-        new("https://sbai.4399.com/4399swf/upload_swf/ftp15/linxy/20150324/gun/v3690g.htm");
+        new("https://sbai.4399.com/4399swf/upload_swf/ftp15/linxy/20150324/gun/v3740aa.htm");
 }

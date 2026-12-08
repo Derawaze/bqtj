@@ -55,12 +55,12 @@ public sealed class GamePageResolutionTests
     }
 
     [Fact]
-    public void PinnedFallbackIsAlwaysUsableOffline()
+    public void PinnedFallbackPassesTheSameEntryValidation()
     {
         Assert.True(GamePageHtml.TryValidate(
             GamePageDefaults.PinnedGamePageUri.AbsoluteUri,
             out var pinned));
-        Assert.Equal("3690g", GamePageHtml.ReadVersionLabel(pinned));
+        Assert.Equal("3740aa", GamePageHtml.ReadVersionLabel(pinned));
     }
 
     [Theory]
@@ -107,11 +107,13 @@ public sealed class GamePageResolutionTests
         Assert.True(resolution.IsCurrent);
     }
 
-    [Fact]
-    public async Task UpdatesEntryWhenPlatformPublishesNewerVersion()
+    [Theory]
+    [InlineData("3702c")]
+    [InlineData("3740aa")]
+    public async Task UpdatesEntryWhenPlatformPublishesNewerVersion(string version)
     {
-        const string newerHtml = """
-            <iframe src='https://sda.4399.com/4399swf/upload_swf/ftp15/linxy/20150324/gun/v3702c.htm'></iframe>
+        var newerHtml = $"""
+            <iframe src='https://sda.4399.com/4399swf/upload_swf/ftp15/linxy/20150324/gun/v{version}.htm'></iframe>
             """;
         var cache = new InMemoryCache();
         var resolver = new GamePageResolver((_, _) => Task.FromResult<string?>(OfficialHtml));
@@ -127,9 +129,11 @@ public sealed class GamePageResolutionTests
             cache);
 
         Assert.Equal("3690g", first.VersionLabel);
-        Assert.Equal("3702c", second.VersionLabel);
         Assert.Equal(GamePageResolutionSource.OfficialPage, second.Source);
-        Assert.Equal("3702c", GamePageHtml.ReadVersionLabel(cache.Load()!.GamePageUri));
+        Assert.Equal(version, second.VersionLabel);
+        Assert.Equal($"https://sbai.4399.com/4399swf/upload_swf/ftp15/linxy/20150324/gun/v{version}.htm",
+            second.GamePageUri.AbsoluteUri);
+        Assert.Equal(second.GamePageUri, cache.Load()!.GamePageUri);
     }
 
     [Fact]

@@ -5,6 +5,16 @@ namespace BqtjLauncher.Application.Tests;
 public sealed class GameWindowSizingTests
 {
     [Theory]
+    [InlineData(950, 599, true, false)]
+    [InlineData(949, 600, true, false)]
+    [InlineData(950, 600, true, true)]
+    [InlineData(951, 601, true, true)]
+    [InlineData(950, 599, false, true)]
+    public void ScriptCalibrationNeverAcceptsAClientAreaSmallerThanTheNativeViewport(
+        int width, int height, bool scriptLocked, bool expected)
+        => Assert.Equal(expected, GameWindowSizing.IsClientAreaFitted(width, height, 950, 600, scriptLocked));
+
+    [Theory]
     [InlineData(950, 600, 1, 1)]
     [InlineData(1425, 900, 1.5, 1.5)]
     [InlineData(1901, 1106, 2, 1.8433333333333333333333333333)]

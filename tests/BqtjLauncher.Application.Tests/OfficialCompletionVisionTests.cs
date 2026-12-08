@@ -3,11 +3,11 @@ using BqtjLauncher.Runtime.Flash;
 
 namespace BqtjLauncher.Application.Tests;
 
-/// <summary>整体完成依据标题左侧独立绿勾，排除OCR装饰、其他行的绿勾及错误形状。</summary>
+/// <summary>整体完成依据N/N标题左侧绿色状态标记，不限制形状；其他行或红色不能替代。</summary>
 public sealed class OfficialCompletionVisionTests
 {
     [Fact]
-    public void CustomOfficialTitleStillRequiresTheSameGreenCheckGeometry()
+    public void CustomOfficialTitleStillRequiresItsOwnGreenMarker()
     {
         using var image = new Bitmap(Path.Combine(AppContext.BaseDirectory, "Fixtures", "official-completed-header.png"));
         OcrLine[] lines = [new("√我的日常23/23", new(27, 16, 122, 17), .95)];
@@ -26,14 +26,14 @@ public sealed class OfficialCompletionVisionTests
     }
     [Theory]
     [InlineData("check", true)]
-    [InlineData("slash", false)]
-    [InlineData("cross", false)]
-    [InlineData("box", false)]
-    [InlineData("line", false)]
+    [InlineData("slash", true)]
+    [InlineData("cross", true)]
+    [InlineData("box", true)]
+    [InlineData("line", true)]
     [InlineData("other-row", false)]
     [InlineData("red-check", false)]
     [InlineData("none", false)]
-    public void RequiresGreenCheckBesideCompletedHeader(string shape, bool expected)
+    public void RequiresGreenMarkerBesideCompletedHeaderWithoutCheckingItsShape(string shape, bool expected)
     {
         using var image = new Bitmap(182, 420);
         using var graphics = Graphics.FromImage(image);

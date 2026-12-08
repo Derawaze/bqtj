@@ -158,6 +158,7 @@ internal sealed class FlashGameProcessSession : IAutomationGameSession
     public Guid Id { get; }
 
     public Guid ProfileId { get; }
+    public int ContainerProcessId => _process.Id;
 
     public Task Completion => _completion.Task;
 
@@ -223,6 +224,16 @@ internal sealed class FlashGameProcessSession : IAutomationGameSession
             return;
         }
 
+        // 脚本安排的关窗及面板退出已经决定关闭，先免除容器的手动确认。
+        if (_automationEnabled)
+        {
+            using var approval = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            approval.CancelAfter(TimeSpan.FromSeconds(1));
+            try { await AutomationSessionPipe.SendAsync(_process.Id, new(Id, "allow-close"), approval.Token).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException
+                || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+            { /* 容器无响应时仍沿用下方等待与终止流程。 */ }
+        }
         _ = _process.CloseMainWindow();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));

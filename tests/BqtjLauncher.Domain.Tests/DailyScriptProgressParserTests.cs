@@ -9,6 +9,11 @@ public sealed class DailyScriptProgressParserTests
     [InlineData("日常操作复制 0/35", 0, 35)]
     [InlineData("✔日常操作复制 35/35", 35, 35)]
     [InlineData("/日常操作复制22/22", 22, 22)]
+    [InlineData("w日常操作29/29", 29, 29)]
+    [InlineData("w日常操作22/29", 22, 29)]
+    [InlineData("V日常操作29/29", 29, 29)]
+    [InlineData("v日常操作22/29", 22, 29)]
+    [InlineData("W日常操作29/29", 29, 29)]
     public void ReadsOnlyValidUniqueHeader(string text, int completed, int total)
         => Assert.Equal(new DailyScriptProgress(completed, total), DailyScriptProgressParser.Parse(["保存存档", text]));
 

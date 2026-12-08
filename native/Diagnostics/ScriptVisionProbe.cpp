@@ -7,15 +7,19 @@
 #include <string>
 #include <vector>
 #include <map>
+#include "../FlashHost/background_pointer_protocol.h"
 
 /* 合成窗口仅测试自己的Flash同名子窗口；不枚举、截图或点击用户的游戏。 */
 struct KeyCounts { int down = 0, up = 0; };
 static std::map<HWND, KeyCounts> window_keys;
+static std::map<HWND, std::wstring> window_text;
 static std::map<HWND, bool> hover_visible;
 static int clicks = 0;
 static int moves = 0, key_downs = 0, key_ups = 0, held_key = 0;
 static int held_mask = 0; static bool diagonal_seen = false;
 static bool ai_rise_seen = false, n_released_while_rising = false;
+static UINT pointer_message;
+static std::map<HWND, int> local_hover_calls;
 static void paint(HWND window, HDC dc) {
     RECT area; GetClientRect(window, &area);
     HBRUSH background = CreateSolidBrush(RGB(15, 23, 35)); FillRect(dc, &area, background); DeleteObject(background);
@@ -47,6 +51,18 @@ static void paint(HWND window, HDC dc) {
     SelectObject(dc, previous); DeleteObject(font);
 }
 static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM word, LPARAM value) {
+    if (message == WM_CHAR) { window_text[window] += (wchar_t)word; return 0; }
+    if (pointer_message && message == pointer_message) {
+        if (!word) {
+            for (auto& entry : hover_visible) if (GetParent(entry.first) == window) entry.second = false;
+            return 1;
+        }
+        HWND target = (HWND)word;
+        if (GetParent(target) != window) return 0;
+        hover_visible[target] = LOWORD(value) == 150 && HIWORD(value) == 480;
+        local_hover_calls[target]++;
+        return 1;
+    }
     if (message == WM_PAINT) { PAINTSTRUCT state; auto dc = BeginPaint(window, &state); paint(window, dc); EndPaint(window, &state); return 0; }
     if (message == WM_PRINT || message == WM_PRINTCLIENT) { paint(window, (HDC)word); return 0; }
     if (message == WM_LBUTTONDOWN) { clicks++; return 0; }
@@ -57,6 +73,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM word, LPARAM
         key_downs++; held_key = (int)word;
         if (word == 'W') held_mask |= 1; if (word == 'D') held_mask |= 2;
         if (word == 'N') held_mask |= 4;
+        if (word == VK_RETURN) window_text[window] += L'\r';
         if (held_mask == 3) diagonal_seen = true;
         if ((held_mask & 5) == 5) ai_rise_seen = true;
         return 0;
@@ -123,10 +140,12 @@ static std::vector<unsigned char> bitmap(const std::string& data, int width, int
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2 || argc > 3) return 2;
     SetProcessDPIAware();
+    pointer_message = RegisterWindowMessageW(BQTJ_BACKGROUND_POINTER_MESSAGE);
     auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW windowClass = {}; windowClass.lpfnWndProc = procedure; windowClass.hInstance = instance;
     windowClass.lpszClassName = L"BqtjScriptFixtureRoot"; RegisterClassW(&windowClass);
     windowClass.lpszClassName = L"MacromediaFlashPlayerActiveX"; RegisterClassW(&windowClass);
+    windowClass.lpszClassName = L"BqtjNativeFlashHost"; RegisterClassW(&windowClass);
     auto root = CreateWindowW(L"BqtjScriptFixtureRoot", L"脚本视觉合成夹具", WS_OVERLAPPEDWINDOW, 40, 40, 990, 660, nullptr, nullptr, instance, nullptr);
     auto game = CreateWindowW(L"MacromediaFlashPlayerActiveX", L"", WS_CHILD | WS_VISIBLE, 0, 0, 950, 600, root, nullptr, instance, nullptr);
     ShowWindow(root, SW_SHOWNOACTIVATE); UpdateWindow(root); pump();
@@ -206,7 +225,15 @@ int wmain(int argc, wchar_t** argv) {
         response = request("click", 410, 260, 0, 0); pump(); if (cursor_available) require(GetCursorPos(&after) != FALSE, "cursor-unavailable");
         require(response.find(" ok ") != std::string::npos && clicks == 1 && (!cursor_available || (before.x == after.x && before.y == after.y))
             && foreground == GetForegroundWindow(), "background-input");
+        // 中文与换行只进入目标窗口；其他窗口、前台和鼠标不受影响。
+        auto content = utf8(L"《辅助刷材料脚本》\n切换P1,小白");
+        response = request("text", 0, 0, 0, 0, 0, hex(std::vector<unsigned char>(content.begin(), content.end()))); pump();
+        require(response.find(" ok ") != std::string::npos && window_text[game] == L"《辅助刷材料脚本》\r切换P1,小白"
+            && window_text[cover].empty() && foreground == GetForegroundWindow(), "background-unicode-text-isolation");
+        key_downs = key_ups = 0; window_keys[game] = {};
         auto moves_before = moves;
+        require(request("hover-background", 150, 480, 0, 0).find("background-hover-unavailable") != std::string::npos,
+            "strict-hover-does-not-fall-back-on-an-old-host");
         // 数字样式只改识别图像，蓝色未满计数仍返回真实数字，不被当成绿色完成。
         response = request("quota-counter", 270, 390, 150, 50);
         tokens.clear(); tokens.str(response); tokens >> reply >> number >> state >> time >> encoded;
@@ -257,6 +284,35 @@ int wmain(int argc, wchar_t** argv) {
         require(request("battle-ai-rise", 'N', 'D', 150, 0).find("coordinates") != std::string::npos, "ai-rise-only-w");
         game = firstGame;
         DestroyWindow(secondRoot);
+        // 两个账号等价的独立宿主共享一个视觉进程；租约、截图与清理必须各自独立。
+        auto localRootA = CreateWindowW(L"BqtjNativeFlashHost", L"本地悬停A", WS_OVERLAPPEDWINDOW, 40, 40, 990, 660, nullptr, nullptr, instance, nullptr);
+        auto localRootB = CreateWindowW(L"BqtjNativeFlashHost", L"本地悬停B", WS_OVERLAPPEDWINDOW, 80, 80, 990, 660, nullptr, nullptr, instance, nullptr);
+        auto localA = CreateWindowW(L"MacromediaFlashPlayerActiveX", L"", WS_CHILD | WS_VISIBLE, 0, 0, 950, 600, localRootA, nullptr, instance, nullptr);
+        auto localB = CreateWindowW(L"MacromediaFlashPlayerActiveX", L"", WS_CHILD | WS_VISIBLE, 0, 0, 950, 600, localRootB, nullptr, instance, nullptr);
+        ShowWindow(localRootA, SW_SHOWNOACTIVATE); ShowWindow(localRootB, SW_SHOWNOACTIVATE); pump();
+        auto green_pixel = [&] {
+            auto answer = request("pixels", 800, 420, 1, 1);
+            std::istringstream fields(answer); std::string a, b, state, time, json, pixel;
+            fields >> a >> b >> state >> time >> json >> pixel;
+            require(state == "ok", "local-hover-capture");
+            return (unsigned char)unhex(pixel)[1] == 210;
+        };
+        game = localA;
+        require(request("hover-background", 150, 480, 0, 0).find(" ok ") != std::string::npos && green_pixel(), "local-host-hover-a");
+        require(request("hover-background", 150, 480, 0, 0).find(" ok ") != std::string::npos, "queued-local-hover-a");
+        auto before_queue = local_hover_calls[localA];
+        Sleep(1100);
+        require(green_pixel() && local_hover_calls[localA] > before_queue, "queued-capture-renews-local-hover");
+        game = localB;
+        require(!green_pixel(), "local-hover-does-not-leak-to-b");
+        require(request("hover-background", 150, 480, 0, 0).find(" ok ") != std::string::npos && green_pixel(), "local-host-hover-b");
+        game = localA;
+        require(request("hover-end", 0, 0, 0, 0).find(" ok ") != std::string::npos && !green_pixel(), "local-hover-clear-a");
+        game = localB;
+        require(green_pixel(), "clearing-a-keeps-b-hover");
+        require(request("release", 0, 0, 0, 0).find(" ok ") != std::string::npos && !hover_visible[localB], "release-clears-local-hover");
+        game = localA; request("release", 0, 0, 0, 0);
+        game = firstGame;
         if (cursor_available) { GetCursorPos(&after); require(before.x == after.x && before.y == after.y, "hover-key-do-not-move-cursor"); }
         require(foreground == GetForegroundWindow(), "hover-key-no-activation");
         require(request("ocr", 0, 0, 20, 20, 0, "", GetCurrentProcessId() + 100000).find("target-changed") != std::string::npos, "identity");
@@ -268,10 +324,14 @@ int wmain(int argc, wchar_t** argv) {
         require(request("ocr", 0, 0, 20, 20).find("target-size") != std::string::npos, "resized");
         SetWindowPos(game, nullptr, 0, 0, 950, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         require(request("release", 0, 0, 0, 0).find(" ok ") != std::string::npos, "release");
+        game = localA;
+        require(request("hover-background", 150, 480, 0, 0).find(" ok ") != std::string::npos && hover_visible[localA], "hover-pending-at-worker-exit");
         CloseHandle(inputWrite); inputWrite = nullptr;
         auto start = GetTickCount64();
         while (WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0 && GetTickCount64() - start < 5000) { pump(); Sleep(10); }
         DWORD exitCode; GetExitCodeProcess(process.hProcess, &exitCode); require(exitCode == 0, "worker-exit");
+        require(!hover_visible[localA], "worker-exit-clears-local-hover");
+        DestroyWindow(localRootB); DestroyWindow(localRootA);
         DestroyWindow(cover);
         std::cout << "PASS: native shared OCR, covered capture, template matching, background input, two-window key isolation, identity, stale frame, minimized/resize pause and exit\n";
         if (!cursor_available) std::cout << "NOTE: system cursor assertion unavailable on this non-interactive desktop; own-window input assertions passed\n";

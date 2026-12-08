@@ -85,7 +85,9 @@ try {
         'scripts/README.md',
         'scripts/official-daily/script.json'
     )
-    $requiredFiles += @(Get-ChildItem -LiteralPath (Join-Path $repositoryRoot 'resources/automation/sky-top') -File | ForEach-Object { 'scripts/resources/loot/' + $_.Name })
+    # 递归保留共享素材和关卡包的相对路径，新增关卡仍纳入严格清单校验。
+    $resourceRoot = Join-Path $repositoryRoot 'resources/automation'
+    $requiredFiles += @(Get-ChildItem -LiteralPath $resourceRoot -File -Recurse | ForEach-Object { 'scripts/resources/automation/' + [IO.Path]::GetRelativePath($resourceRoot, $_.FullName).Replace([char]92, [char]47) })
     if (Test-Path -LiteralPath (Join-Path $repositoryRoot 'LICENSE') -PathType Leaf) {
         $requiredFiles += 'LICENSE'
     }

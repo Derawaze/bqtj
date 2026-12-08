@@ -8,6 +8,7 @@ namespace BqtjLauncher.Runtime.Flash;
 /// <summary>战后物品分类与路线分开；只为本关材料绕路，装备与宝箱顺带拾取，不用品质光晕判断种类。</summary>
 internal static class SkyTopDropVision
 {
+    internal const string PartsPurpose = "parts";
     internal enum DropKind
     {
         ColdGem, GuardGem, HadesCodex, Equipment, Weapon, Voucher, Offhand, Device,
@@ -25,38 +26,48 @@ internal static class SkyTopDropVision
     /// <summary>一次任务的图案与拾取规则快照；外部资源更新从下一次任务生效。</summary>
     internal sealed record Catalog(Pattern[] Patterns, bool DetectCold, bool PickupCold, SkyTopLootSearch.Plan? Search, SkyTopFixedSweep.Settings? Sweep = null);
     private static readonly Lazy<Catalog> Default = new(() => Load("天空顶"));
-    internal static string ResourceDirectory => Path.Combine(AppContext.BaseDirectory, "scripts", "resources", "loot");
+    // 新包优先使用分关卡目录；只有整套新索引不存在时才沿用旧版扁平资源。
+    internal static string ResourceDirectory
+    {
+        get
+        {
+            var directory = Path.Combine(AppContext.BaseDirectory, "scripts", "resources", "automation");
+            return File.Exists(Path.Combine(directory, "catalog.json")) ? directory
+                : Path.Combine(AppContext.BaseDirectory, "scripts", "resources", "loot");
+        }
+    }
 
-    /// <summary>按关卡选择候选图案；全局宝箱与该关卡目标合并，不带入其他关卡的目标。</summary>
+    /// <summary>按关卡和用途冻结候选图案；共用宝箱仅在本用途明确启用时加入。</summary>
     internal static Catalog Load(string map, string purpose = "daily-materials", string? directory = null)
     {
         directory ??= ResourceDirectory;
-        var manifest = JsonSerializer.Deserialize<Manifest>(File.ReadAllText(Path.Combine(directory, "catalog.json")), JsonOptions)
-            ?? throw new InvalidDataException("掉落图标目录为空。");
-        if (manifest.Version != 3) throw new InvalidDataException("掉落图标目录版本不兼容，需要version=3。");
-        var profile = manifest.Profiles.SingleOrDefault(item => item.Map == map && item.Purpose == purpose)
-            ?? throw new InvalidDataException($"没有{map}的{purpose}拾取规则。");
-        var items = manifest.Items.ToDictionary(item => item.Id, StringComparer.Ordinal);
-        var pickup = manifest.GlobalPickup.Concat(profile.Pickup).ToHashSet(StringComparer.Ordinal);
+        var rules = ReadRules(directory, map, purpose);
+        var profile = rules.Profile;
+        var items = rules.Items;
+        var pickup = (profile.IncludeSharedPickup ? rules.SharedPickup : []).Concat(profile.Pickup).ToHashSet(StringComparer.Ordinal);
         var recognize = profile.Recognize.Concat(pickup).ToHashSet(StringComparer.Ordinal);
         if (recognize.Any(id => !items.ContainsKey(id))) throw new InvalidDataException("拾取规则引用了不存在的物品ID。");
+        if (profile.ExtraScales?.Any(scale => scale is < .25 or > 2) == true)
+            throw new InvalidDataException("拾取规则的附加图案尺寸无效。");
         var patterns = new List<Pattern>();
         foreach (var id in recognize)
         {
-            var item = items[id];
+            var source = items[id];
+            var item = source.Item;
             foreach (var template in item.Patterns)
             {
                 if (Path.GetFileName(template.Image) != template.Image || template.Scales.Length == 0
                     || template.Scales.Any(scale => scale is < .25 or > 2) || template.Threshold is < .5 or > 1)
                     throw new InvalidDataException($"{item.Name}的图标路径、尺寸或阈值无效。");
-                using var stream = File.OpenRead(Path.Combine(directory, template.Image));
+                using var stream = File.OpenRead(Path.Combine(source.Directory, template.Image));
                 using var original = new Bitmap(stream);
-                foreach (var scale in template.Scales)
+                // 零件模式也要识别超远视距场景里的放大掉落，按当前用途补充匹配尺寸。
+                foreach (var scale in template.Scales.Concat(profile.ExtraScales ?? []).Distinct())
                     patterns.Add(BuildPattern(original, scale, item, template, pickup.Contains(id)));
             }
         }
-        var cold = manifest.Items.Single(item => item.Detector == "cold-crystal");
-        if (recognize.Contains(cold.Id) && !patterns.Any(pattern => pattern.Kind == DropKind.ColdGem))
+        var detectCold = recognize.Any(id => items[id].Item.Detector == "cold-crystal");
+        if (detectCold && !patterns.Any(pattern => pattern.Kind == DropKind.ColdGem))
             throw new InvalidDataException("冷冻宝石缺少本体图案，请合并覆盖最新scripts资源。");
         if (profile.Search is { } search && (search.TimeoutSeconds <= 0 || search.Legs.Length == 0
             || search.Legs.Any(leg => leg.Keys is not ("W" or "A" or "S" or "D" or "WD" or "WA" or "SD" or "SA")
@@ -69,11 +80,63 @@ internal static class SkyTopDropVision
             || sweep.MiniMap is { } mapRegion && (mapRegion.X < 0 || mapRegion.Y < 0 || mapRegion.Width < 3 || mapRegion.Height < 3
                 || mapRegion.X + mapRegion.Width > 950 || mapRegion.Y + mapRegion.Height > 600)))
             throw new InvalidDataException("上移/右移输入上限、补捡行距或短按时长无效，请更新脚本资源。");
-        return new(patterns.ToArray(), recognize.Contains(cold.Id), pickup.Contains(cold.Id), profile.Search, profile.Sweep);
+        return new(patterns.ToArray(), detectCold, pickup.Any(id => items[id].Item.Detector == "cold-crystal"), profile.Search, profile.Sweep);
     }
 
+    /// <summary>读取本关清单和共享定义，不读取其他关卡；兼容已交付的version=3扁平清单。</summary>
+    private static Rules ReadRules(string directory, string map, string purpose)
+    {
+        var path = Path.Combine(directory, "catalog.json");
+        using var json = JsonDocument.Parse(File.ReadAllText(path));
+        var version = json.RootElement.GetProperty("version").GetInt32();
+        if (version == 3)
+        {
+            var legacy = ReadManifest<Manifest>(path);
+            var profile = legacy.Profiles.SingleOrDefault(item => item.Map == map && item.Purpose == purpose)
+                ?? throw new InvalidDataException($"没有{map}的{purpose}拾取规则。");
+            return new(legacy.GlobalPickup, profile with { IncludeSharedPickup = true },
+                legacy.Items.ToDictionary(item => item.Id, item => new ItemSource(item, directory), StringComparer.Ordinal));
+        }
+        if (version != 4) throw new InvalidDataException("掉落图标目录版本不兼容，需要version=3或4。");
+        var index = ReadManifest<PackIndex>(path);
+        var link = index.Maps.SingleOrDefault(item => item.Map == map)
+            ?? throw new InvalidDataException($"没有{map}的资源包。");
+        var mapPath = ResolveCatalogPath(directory, link.Catalog);
+        var sharedPath = ResolveCatalogPath(directory, index.Shared);
+        var pack = ReadManifest<MapPack>(mapPath);
+        if (pack.Map != map) throw new InvalidDataException("关卡资源包与索引登记的地图不一致。");
+        var selected = pack.Profiles.SingleOrDefault(item => item.Purpose == purpose)
+            ?? throw new InvalidDataException($"没有{map}的{purpose}拾取规则。");
+        // 刷零件收窄图案清单，上沿按键预算继续使用天空顶材料路线配置。
+        if (purpose == PartsPurpose && selected.Sweep is null)
+            selected = selected with { Sweep = pack.Profiles.Single(item => item.Purpose == "daily-materials").Sweep };
+        var shared = ReadManifest<SharedPack>(sharedPath);
+        var sources = shared.Items.Select(item => new ItemSource(item, Path.GetDirectoryName(sharedPath)!))
+            .Concat(pack.Items.Select(item => new ItemSource(item, Path.GetDirectoryName(mapPath)!)));
+        return new(shared.Pickup, selected, sources.ToDictionary(item => item.Item.Id, StringComparer.Ordinal));
+    }
+
+    /// <summary>清单引用限定在资源根目录中；图片仍只允许引用所在清单旁的文件。</summary>
+    private static string ResolveCatalogPath(string directory, string relative)
+    {
+        var root = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var path = Path.GetFullPath(Path.Combine(root, relative));
+        if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("资源清单路径不能离开资源目录。");
+        return path;
+    }
+
+    private static T ReadManifest<T>(string path) => JsonSerializer.Deserialize<T>(File.ReadAllText(path), JsonOptions)
+        ?? throw new InvalidDataException("资源清单为空：" + Path.GetFileName(path));
+
+    private sealed record Rules(string[] SharedPickup, Profile Profile, Dictionary<string, ItemSource> Items);
+    private sealed record ItemSource(Item Item, string Directory);
+    private sealed record PackIndex(string Shared, MapLink[] Maps);
+    private sealed record MapLink(string Map, string Catalog);
+    private sealed record SharedPack(string[] Pickup, Item[] Items);
+    private sealed record MapPack(string Map, Profile[] Profiles, Item[] Items);
     private sealed record Manifest(int Version, string[] GlobalPickup, Profile[] Profiles, Item[] Items);
-    private sealed record Profile(string Map, string Purpose, string[] Pickup, string[] Recognize, SkyTopLootSearch.Plan? Search, SkyTopFixedSweep.Settings? Sweep);
+    private sealed record Profile(string Map, string Purpose, string[] Pickup, string[] Recognize, SkyTopLootSearch.Plan? Search, SkyTopFixedSweep.Settings? Sweep,
+        bool IncludeSharedPickup = false, double[]? ExtraScales = null);
     private sealed record Item(string Id, string Name, DropKind Kind, Template[] Patterns, string? Detector);
     private sealed record Template(string Image, double[] Scales, double Threshold, bool Masked);
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -83,14 +146,14 @@ internal static class SkyTopDropVision
     };
 
     /// <summary>冷冻宝石定位堆叠晶面，其余种类匹配自身图案；未知物品不擅自标成材料。</summary>
-    internal static IReadOnlyList<Drop> Find(ScriptPixels image, ScriptRect? player, ScriptRect? exit, Catalog? catalog = null)
+    internal static IReadOnlyList<Drop> Find(ScriptPixels image, ScriptRect? player, ScriptRect? exit, Catalog? catalog = null, int sceneHeight = 490)
     {
         catalog ??= Default.Value;
         var result = new List<Drop>();
         var candidates = new List<Drop>();
         // 同一帧只分桶一次。每张图案从颜色可能匹配的位置开始，避免逐图案扫描几十次全画面。
         var buckets = new List<int>?[512];
-        for (var y = 0; y < 490; y++) for (var x = 0; x < image.Width; x++)
+        for (var y = 0; y < sceneHeight; y++) for (var x = 0; x < image.Width; x++)
         {
             var index = y * image.Width + x; var at = index * 3;
             var bucket = (image.Bgr[at] >> 5) | ((image.Bgr[at + 1] >> 5) << 3) | ((image.Bgr[at + 2] >> 5) << 6);
@@ -106,7 +169,8 @@ internal static class SkyTopDropVision
                 foreach (var position in positions)
                 {
                     var x = position % image.Width - anchor.X; var y = position / image.Width - anchor.Y;
-                    if (x < 0 || y < 0 || x >= image.Width - pattern.Width || y >= 490 - pattern.Height) continue;
+                    if (x < 0 || y < 0 || x >= image.Width - pattern.Width || y >= sceneHeight - pattern.Height
+                        || sceneHeight > 490 && y >= 490 && x < 210) continue;
                     // 抽奖奖品可能碰到栏下沿，任何相交图案都不能作为地面材料种子；被挡物品靠固定扫取覆盖。
                     if (y < 73 && (x < 260 || x + pattern.Width > 800)) continue;
                     var reward = SkyTopSceneVision.RewardOverlay;
@@ -127,7 +191,8 @@ internal static class SkyTopDropVision
         foreach (var candidate in candidates.OrderByDescending(item => item.Confidence))
             if (!result.Any(item => item.Name == candidate.Name && SameItem(item.Bounds, candidate.Bounds))) result.Add(candidate);
         // 先识别具体物品，再在其余可见区域检查晶面，避免蓝色装置被误认成冷冻宝石。
-        var coldSeeds = result.Where(item => item.Kind == DropKind.ColdGem).ToArray();
+        var coldSeeds = result.Where(item => item.Kind == DropKind.ColdGem
+            && !result.Any(other => other.Kind == DropKind.LifeCatalyst && CoversColdSeed(other, item))).ToArray();
         result.RemoveAll(item => item.Kind == DropKind.ColdGem);
         var cold = coldSeeds.ToList();
         if (catalog.DetectCold) FindColdGroups(image, player, exit, cold, result, coldSeeds, catalog.PickupCold);
@@ -147,6 +212,18 @@ internal static class SkyTopDropVision
     // 颜色桶只是加速索引；用桶内最小距离筛选，原有110阈值内的像素一个也不漏。
     private static int MinimumError(byte value, int bucket)
         => Math.Max(0, Math.Max(bucket * 32 - value, value - (bucket * 32 + 31)));
+
+    /// <summary>高可信生命催化剂盖住冷冻宝石候选中心和大半面积时，排除瓶体及其光效命中。</summary>
+    private static bool CoversColdSeed(Drop catalyst, Drop seed)
+    {
+        if (catalyst.Confidence < seed.Confidence + .05) return false;
+        var a = catalyst.Bounds;
+        var b = seed.Bounds;
+        if (!Contains(a, b.X + b.Width / 2, b.Y + b.Height / 2)) return false;
+        var width = Math.Min(a.X + a.Width, b.X + b.Width) - Math.Max(a.X, b.X);
+        var height = Math.Min(a.Y + a.Height, b.Y + b.Height) - Math.Max(a.Y, b.Y);
+        return width * height * 2 >= b.Width * b.Height;
+    }
 
     /// <summary>完整本体图案确认身份，晶面群只扩展同一堆的范围；青色装置、云层和出口光效不能单独产生材料。</summary>
     private static void FindColdGroups(ScriptPixels image, ScriptRect? player, ScriptRect? exit, List<Drop> found,

@@ -1,0 +1,8 @@
+#ifndef BQTJ_BACKGROUND_POINTER_PROTOCOL_H
+#define BQTJ_BACKGROUND_POINTER_PROTOCOL_H
+
+/* 只传窗口句柄和客户区坐标；清除请求的wParam为0，不跨进程传指针。 */
+#define BQTJ_BACKGROUND_POINTER_MESSAGE L"Bqtj.BackgroundPointer.v1"
+#define BQTJ_BACKGROUND_POINTER_LEASE_MS 1500
+
+#endif

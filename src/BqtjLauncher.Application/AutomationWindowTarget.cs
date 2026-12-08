@@ -15,6 +15,8 @@ public interface IAutomationGameRuntime : IGameRuntime
 /// <summary>绑定会话的容器通信能力；目标获取和倍率设置都不通过桌面窗口猜测。</summary>
 public interface IAutomationGameSession : IGameSession
 {
+    /// <summary>窗口快捷入口用于核对请求来自哪个容器进程。</summary>
+    int ContainerProcessId => 0;
     /// <summary>接管时固定原生尺寸，不激活窗口，也不改共享显示偏好。</summary>
     Task AcquireWindowLockAsync(CancellationToken cancellationToken = default);
     Task<AutomationWindowTarget> GetTargetAsync(CancellationToken cancellationToken = default);

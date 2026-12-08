@@ -12,6 +12,7 @@
     <!-- 真实窗口链接到独立夹具；不调用生产App，不读取用户库。 -->
     <Page Include="../../../src/BqtjLauncher.Desktop/ScriptManagerWindow.xaml" Link="ScriptManagerWindow.xaml"/>
     <Compile Include="../../../src/BqtjLauncher.Desktop/ScriptManagerWindow.xaml.cs" Link="ScriptManagerWindow.xaml.cs"/>
+    <Compile Include="../../../src/BqtjLauncher.Desktop/WindowScriptPicker.cs" Link="WindowScriptPicker.cs"/>
     <Compile Include="../../../src/BqtjLauncher.Desktop/ScriptWorkspace.cs" Link="ScriptWorkspace.cs"/>
     <Page Include="../../../src/BqtjLauncher.Desktop/SaveSlotSelectionWindow.xaml" Link="SaveSlotSelectionWindow.xaml"/>
     <Compile Include="../../../src/BqtjLauncher.Desktop/SaveSlotSelectionWindow.xaml.cs" Link="SaveSlotSelectionWindow.xaml.cs"/>

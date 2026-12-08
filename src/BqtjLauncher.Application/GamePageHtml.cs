@@ -11,7 +11,7 @@ namespace BqtjLauncher.Application;
 /// </summary>
 public static partial class GamePageHtml
 {
-    /// <summary>可承载游戏包装页的 4399 主机。非 4399 域名一律拒绝。</summary>
+    /// <summary>解析时接受的游戏包装页来源，不是连接测试或重试列表；实际镜像映射由 GamePageResolver 决定。</summary>
     private static readonly string[] AllowedHosts =
     [
         "sda.4399.com",
@@ -34,13 +34,16 @@ public static partial class GamePageHtml
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PlayerUrlPattern();
 
+    // 平台会在数字后附多个字母，例如 v3740aa，入口校验和显示应使用同一版本格式。
+    private const string VersionToken = "v(?<version>[0-9]{3,5}[a-z]*)";
+
     [GeneratedRegex(
-        "^v[0-9]{3,5}[a-z]?\\.htm$",
+        "^" + VersionToken + "\\.htm$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex VersionedFileNamePattern();
 
     [GeneratedRegex(
-        "v(?<version>[0-9]{3,5}[a-z]?)\\.(?:htm|swf)$",
+        VersionToken + "\\.(?:htm|swf)$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex VersionLabelPattern();
 

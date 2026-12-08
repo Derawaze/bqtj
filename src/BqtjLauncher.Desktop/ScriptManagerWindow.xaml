@@ -52,7 +52,7 @@
         </DockPanel>
         <Border Grid.Row="1" Background="#141B27" BorderBrush="#35455C" BorderThickness="1" CornerRadius="7" Padding="12,8" Margin="0,0,0,12">
             <StackPanel>
-                <TextBlock Text="日常默认优先运行游戏内「日常操作复制」，没有则用「日常操作」，也可指定名称。游戏窗口可以被遮挡，但不能最小化。" Foreground="{StaticResource MutedTextBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock Text="游戏窗口可以遮挡，请勿最小化。" Foreground="{StaticResource MutedTextBrush}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
             </StackPanel>
         </Border>
         <Grid Grid.Row="2">
@@ -62,7 +62,7 @@
                     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                     <TextBlock Text="脚本方案" Style="{StaticResource SectionTitle}"/>
                     <Grid Grid.Row="1" Margin="0,0,0,10">
-                        <TextBox x:Name="SearchPlans" ToolTip="按方案名称搜索，内置模板也保存在此处" TextChanged="SearchPlans_Changed" Padding="10,7,30,7"/>
+                        <TextBox x:Name="SearchPlans" ToolTip="搜索方案" TextChanged="SearchPlans_Changed" Padding="10,7,30,7"/>
                         <Path Data="M 11,11 L 16,16 M 12,7 A 5,5 0 1 1 2,7 A 5,5 0 1 1 12,7" Stroke="#9DAABD" StrokeThickness="1.7" Width="18" Height="18" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" IsHitTestVisible="False"/>
                     </Grid>
                     <ListBox x:Name="PlansList" Grid.Row="2" SelectionChanged="Plan_Changed" MouseDoubleClick="Plan_DoubleClick" Background="#141B27" Foreground="#E8EDF5" BorderBrush="#35455C">
@@ -82,7 +82,7 @@
                     <Grid>
                         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="75"/><ColumnDefinition Width="95"/></Grid.ColumnDefinitions>
                         <StackPanel Margin="0,0,10,0"><TextBlock Text="方案名称"/><TextBox x:Name="PlanName" TextChanged="Metadata_Changed" Margin="0,5,0,0"/></StackPanel>
-                        <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="默认倍率"/><TextBox x:Name="Speed" TextChanged="Metadata_Changed" Text="2" Margin="0,5,0,0"/></StackPanel>
+                        <StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="方案倍率" ToolTip="本方案的运行倍率，默认2倍；子方案使用自己的倍率。"/><TextBox x:Name="Speed" TextChanged="Metadata_Changed" Text="2" Margin="0,5,0,0"/></StackPanel>
                         <StackPanel Grid.Column="2"><TextBlock Text="并发数 · 0不限"/><TextBox x:Name="Concurrency" TextChanged="Metadata_Changed" Text="0" Margin="0,5,0,0"/></StackPanel>
                     </Grid>
                     <TextBlock x:Name="EditorState" Grid.Row="1" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource MutedTextBrush}" Margin="0,10,0,8"/>
@@ -94,13 +94,25 @@
                             <RichTextBox x:Name="SourceEditor" Grid.Column="1" Background="Transparent" Foreground="#E8EDF5" BorderThickness="0"
                                 FontFamily="Consolas,Microsoft YaHei UI" FontSize="14" AcceptsTab="True" CaretBrush="White" MouseDoubleClick="Editor_DoubleClick"
                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
-                                TextChanged="Source_Changed" ScrollViewer.ScrollChanged="Editor_ScrollChanged"/>
+                                TextChanged="Source_Changed" ScrollViewer.ScrollChanged="Editor_ScrollChanged"
+                                PreviewMouseLeftButtonDown="WindowDrag_Start" PreviewMouseMove="WindowScript_Drag">
+                                <RichTextBox.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Header="运行选中语句…" Click="RunSelection_Click"/>
+                                        <Separator/>
+                                        <MenuItem Header="剪切" Command="ApplicationCommands.Cut"/>
+                                        <MenuItem Header="复制" Command="ApplicationCommands.Copy"/>
+                                        <MenuItem Header="粘贴" Command="ApplicationCommands.Paste"/>
+                                        <MenuItem Header="全选" Command="ApplicationCommands.SelectAll"/>
+                                    </ContextMenu>
+                                </RichTextBox.ContextMenu>
+                            </RichTextBox>
                         </Grid>
                     </Border>
                     <TextBlock x:Name="ValidationText" Grid.Row="3" Foreground="#D6AA55" TextWrapping="Wrap" FontSize="12" MaxHeight="65" Margin="0,8,0,0"/>
                     <StackPanel Grid.Row="4" Margin="0,10,0,0">
-                        <TextBlock Text="方案设置和日常操作说明见内置模板注释。" Foreground="#C1CDDD" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                        <CheckBox x:Name="SyncReferences" Content="改名时同步更新所有已有引用" IsChecked="True" Foreground="#C1CDDD" FontSize="12" Margin="0,0,0,10"/>
+                        <TextBlock Text="双击命令插入；命令和选中语句可拖到游戏窗口顶部。" Foreground="#C1CDDD" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                        <CheckBox x:Name="SyncReferences" Content="改名时同步更新引用" IsChecked="True" Foreground="#C1CDDD" FontSize="12" Margin="0,0,0,10"/>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button x:Name="EditButton" Content="编辑方案" Click="Edit_Click" Margin="0,0,8,0"/>
                             <Button x:Name="ValidateButton" Content="校验语句" Click="Validate_Click"/>
@@ -115,43 +127,47 @@
                     <ScrollViewer x:Name="CommandsPanel" Margin="0,0,0,48" VerticalScrollBarVisibility="Auto">
                         <StackPanel>
                             <TextBlock Text="可插入命令" Style="{StaticResource SectionTitle}"/>
-                            <ListBox x:Name="CommandsList" Height="175" SelectionChanged="Command_Changed" MouseDoubleClick="Command_DoubleClick" Background="#141B27" Foreground="#E8EDF5" BorderBrush="#35455C"/>
+                            <ListBox x:Name="CommandsList" Height="175" SelectionChanged="Command_Changed" MouseDoubleClick="Command_DoubleClick" PreviewMouseLeftButtonDown="WindowDrag_Start" PreviewMouseMove="WindowScript_Drag" Background="#141B27" Foreground="#E8EDF5" BorderBrush="#35455C"/>
                             <TextBlock x:Name="CommandHelp" TextWrapping="Wrap" Foreground="{StaticResource MutedTextBrush}" FontSize="12" Margin="0,8,0,12"/>
                             <StackPanel x:Name="AccountParameters">
-                            <TextBlock Text="账号 / 绑定别名" Margin="0,0,0,5"/>
+                            <TextBlock Text="账号" Margin="0,0,0,5"/>
                             <ComboBox x:Name="Accounts" SelectionChanged="Account_Changed" Margin="0,0,0,6"/>
-                            <TextBox x:Name="AccountAlias" ToolTip="可以使用账号别名，实际绑定稳定ID" Margin="0,0,0,8"/>
+                            <TextBox x:Name="AccountAlias" ToolTip="语句中使用的账号名称或别名" Margin="0,0,0,8"/>
                             </StackPanel>
                             <StackPanel x:Name="SaveParameters">
-                            <TextBlock Text="存档 · 名称可校正" Margin="0,0,0,5"/>
+                            <TextBlock Text="存档" Margin="0,0,0,5"/>
                             <ComboBox x:Name="SaveSlots" DisplayMemberPath="Label" SelectionChanged="Save_Changed" Margin="0,0,0,6"/>
-                            <TextBox x:Name="SaveName" ToolTip="仅修改角色显示名称，不改变存档号" Margin="0,0,0,6"/>
+                            <TextBox x:Name="SaveName" ToolTip="存档显示名称" Margin="0,0,0,6"/>
                             <Button Content="校正名称" Click="CorrectName_Click" HorizontalAlignment="Left" Margin="0,0,0,12"/>
                             </StackPanel>
                             <StackPanel x:Name="DailyParameters" Visibility="Collapsed">
                                 <TextBlock Text="游戏内脚本名（可选）" Margin="0,0,0,5"/>
-                                <TextBox x:Name="OfficialDailyName" ToolTip="留空：优先日常操作复制，其次日常操作；填写后只运行该名称" Margin="0,0,0,12"/>
+                                <TextBox x:Name="OfficialDailyName" ToolTip="留空时优先运行日常操作复制，没有则运行日常操作。" Margin="0,0,0,12"/>
                             </StackPanel>
                             <StackPanel x:Name="CallParameters">
                             <TextBlock Text="已保存子方案" Margin="0,0,0,5"/>
                             <ComboBox x:Name="SubPlans" DisplayMemberPath="Name" Margin="0,0,0,10"/>
                             </StackPanel>
                             <StackPanel x:Name="FarmingParameters" Visibility="Collapsed">
-                                <TextBlock Text="刷取关卡（待实机校准）" Margin="0,0,0,5"/>
-                                <ComboBox x:Name="FarmingMap" SelectedIndex="0" Margin="0,0,0,6"><ComboBoxItem Content="天空顶"/></ComboBox>
-                                <TextBlock Text="难度（游戏显示原文）" Margin="0,0,0,5"/>
-                                <TextBox x:Name="FarmingDifficulty" Text="地狱四" Margin="0,0,0,6"/>
+                                <TextBlock Text="关卡" Margin="0,0,0,5"/>
+                                <ComboBox x:Name="FarmingMap" SelectedIndex="0" SelectionChanged="FarmingMap_Changed" Margin="0,0,0,6"><ComboBoxItem Content="天空顶"/><ComboBoxItem Content="苍木道"/></ComboBox>
+                                <TextBlock Text="难度" Margin="0,0,0,5"/>
+                                <ComboBox x:Name="FarmingDifficulty" Margin="0,0,0,6"/>
                                 <TextBlock Text="刷满 / 次数" Margin="0,0,0,5"/>
-                                <TextBox x:Name="FarmingTarget" Text="刷满" ToolTip="填刷满，或正整数次数，例如8次" Margin="0,0,0,10"/>
+                                <TextBox x:Name="FarmingTarget" Text="刷满" ToolTip="刷满、正整数次数，或天空顶填 -1 持续刷零件" Margin="0,0,0,10"/>
                             </StackPanel>
 
-                            <Expander Header="全局常量 / 方案覆盖" IsExpanded="False" Foreground="#E8EDF5">
+                            <StackPanel x:Name="ShuraParameters" Visibility="Collapsed">
+                                <TextBlock Text="修罗难度" Margin="0,0,0,5"/>
+                                <ComboBox x:Name="ShuraDifficulty" Margin="0,0,0,10"/>
+                            </StackPanel>
+                            <Expander Header="常量" IsExpanded="False" Foreground="#E8EDF5">
                                 <StackPanel>
-                                    <TextBlock Text="全局值供所有方案使用；本方案同名值优先。每行 名称=值，语句用 $名称；已开始的运行保持原值。" TextWrapping="Wrap" Foreground="{StaticResource MutedTextBrush}" FontSize="12" Margin="0,8"/>
-                                    <TextBlock Text="全局默认值（单独保存）" Margin="0,0,0,5"/>
+                                    <TextBlock Text="每行填写 名称=值，语句中用 $名称 引用。本方案同名值优先。" TextWrapping="Wrap" Foreground="{StaticResource MutedTextBrush}" FontSize="12" Margin="0,8"/>
+                                    <TextBlock Text="全局常量" Margin="0,0,0,5"/>
                                     <TextBox x:Name="GlobalConstantsText" AcceptsReturn="True" MinHeight="80" VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
                                     <Button Content="保存全局常量" Click="SaveGlobals_Click" HorizontalAlignment="Left" Margin="0,6,0,12"/>
-                                    <TextBlock Text="本方案覆盖（随方案保存，可留空）" Margin="0,0,0,5"/>
+                                    <TextBlock Text="本方案常量（可选）" Margin="0,0,0,5"/>
                                     <TextBox x:Name="ConstantsText" TextChanged="Metadata_Changed" AcceptsReturn="True" MinHeight="80" VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
                                 </StackPanel>
                             </Expander>
@@ -177,7 +193,7 @@
                                 </StackPanel>
                             </Border></DataTemplate></ListBox.ItemTemplate>
                         </ListBox>
-                        <TextBlock Grid.Row="3" Text="暂停只停外部操作，继续后重新观察当前步骤；异常或停止后继续会重试未完成语句，次数计数也重新开始。已完成语句不重跑。游戏内置脚本和自动战斗可能仍在运行。" TextWrapping="Wrap" Foreground="{StaticResource MutedTextBrush}" FontSize="12" Margin="0,12,0,10"/>
+                        <TextBlock Grid.Row="3" Text="暂停、停止时，游戏内脚本和自动战斗可能继续。点击继续保留材料已完成次数，重新观察当前关卡。" TextWrapping="Wrap" Foreground="{StaticResource MutedTextBrush}" FontSize="12" Margin="0,12,0,10"/>
 
                     </Grid>
                 </Grid>

@@ -37,7 +37,9 @@ internal static class Program
                 if (args.Length == 3) await CheckVisionBridgeAsync(root, args[2]);
                 await CheckAsync(root, output);
                 await CheckDefaultDailyAsync(output);
-                File.WriteAllText(Path.Combine(output, "result.txt"), "PASS: account daily defaults, 2x4 first-run picker, cancel keeps scanned names/window without rewriting plans, persisted selection, nested setup, editor/monitor actions, templates, frozen run and default/minimum layouts");
+                await CheckWindowScriptsAsync(output);
+                await CheckWindowControlsAsync(output);
+                File.WriteAllText(Path.Combine(output, "result.txt"), "PASS: account daily defaults, 2x4 first-run picker, cancel keeps scanned names/window without rewriting plans, persisted selection, nested setup, editor/monitor actions, templates, frozen run, window shortcut parameters/controls and no cards, independent minimize, close confirmations and default/minimum layouts");
             }
             catch (Exception error) { File.WriteAllText(Path.Combine(output, "result.txt"), error.ToString()); Environment.ExitCode = 1; }
             finally { app.Shutdown(); }
@@ -61,10 +63,14 @@ internal static class Program
             await vision.BeginAsync(default); await vision.BeginAsync(default);
             var frame = await vision.ReadAsync(target, new(240, 130, 480, 80), default);
             Require(frame.Text.Any(line => line.Text.Contains("读取存档", StringComparison.Ordinal)), "托管OCR协议");
+            Require(frame.Timing is { CaptureMs: >= 0, RecognitionMs: >= 0 }, "新截图OCR返回截图与识别两段耗时");
+            var sameFrame = await vision.ReadAsync(target, new(240, 130, 480, 80), default, frame.SnapshotId);
+            Require(sameFrame.Timing is { CaptureMs: null, RecognitionMs: >= 0 }, "同帧识字只有识别耗时");
             var pixels = await vision.PixelsAsync(target, new(400, 250, 40, 40), frame.SnapshotId, default);
             var scene = await vision.CaptureAsync(target, default);
             Require(scene.Frame.SnapshotId != frame.SnapshotId && scene.Frame.CapturedAt >= frame.CapturedAt
                 && scene.Frame.Text.Count == 0 && scene.Pixels.Bgr.Length == 950 * 600 * 3, "纯像素观察产生新快照及时间，不启动OCR");
+            Require(scene.Frame.Timing is { CaptureMs: >= 0, RecognitionMs: null }, "纯截图只有截图耗时");
             using var memory = new MemoryStream();
             using (var writer = new BinaryWriter(memory, System.Text.Encoding.UTF8, true))
             {
@@ -160,8 +166,6 @@ internal static class Program
         var farming = ScriptSyntax.Parse(Source(editor)).Single().Words;
         Require(Get<StackPanel>(window, "FarmingParameters").IsVisible && farming.Length == 6
             && farming[3] == "天空顶" && farming[4] == "地狱四" && farming[5] == "刷满", "刷材料表单插入完整账号/存档语句");
-        Require(Get<TextBlock>(window, "CommandHelp").Text.Contains("协议7", StringComparison.Ordinal)
-            && Get<TextBlock>(window, "CommandHelp").Text.Contains("首屏无材料", StringComparison.Ordinal), "刷关说明指出组件及条件限额要求");
         var pendingFarming = new ScriptPlan { Version = 2, Source = Source(editor) };
         pendingFarming.AccountBindings[Get<TextBox>(window, "AccountAlias").Text] = selected.Id;
         try { await workspace.RunAsync(pendingFarming); throw new InvalidOperationException("未校准的刷关不应启动"); }
@@ -169,6 +173,29 @@ internal static class Program
         Require(executor.BeginCount == 0 && (await launcher.GetActiveProfileIdsAsync()).Count == 0, "未校准刷关在游戏和视觉启动前拒绝");
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Save(window, Path.Combine(output, "material-farming-editor.png"));
+        Get<ComboBox>(window, "FarmingMap").SelectedIndex = 1;
+        SetSource(editor, ""); Click(window, "插入语句");
+        var cangMu = ScriptSyntax.Parse(Source(editor)).Single().Words;
+        Require(cangMu[3] == "苍木道" && cangMu[4] == "地狱三", "苍木道表单使用本关最高难度");
+        var farmingDifficulty = Get<ComboBox>(window, "FarmingDifficulty");
+        Require(!farmingDifficulty.IsEditable && farmingDifficulty.Items.Count == 9
+            && Equals(farmingDifficulty.Items[4], "神难"), "苍木道提供九档固定选项，第五档为神难");
+        farmingDifficulty.SelectedItem = "普通";
+        SetSource(editor, ""); Click(window, "插入语句");
+        Require(ScriptSyntax.Parse(Source(editor)).Single().Words[4] == "普通", "插入所选材料难度");
+        Save(window, Path.Combine(output, "cangmu-farming-editor.png"));
+        Get<ComboBox>(window, "FarmingMap").SelectedIndex = 0;
+        Require(farmingDifficulty.Items.Count == 10 && Equals(farmingDifficulty.SelectedItem, "地狱四"), "切回天空顶恢复十档选项");
+        commands.SelectedItem = "修罗刷图";
+        SetSource(editor, ""); Click(window, "插入语句");
+        var shura = ScriptSyntax.Parse(Source(editor)).Single().Words;
+        Require(Get<StackPanel>(window, "ShuraParameters").IsVisible && shura.Length == 4 && shura[3] == "最高可选"
+            && Get<ComboBox>(window, "ShuraDifficulty").Items.Count == 10, "修罗表单提供最高可选与修罗一至九");
+        Get<ComboBox>(window, "ShuraDifficulty").SelectedItem = "修罗九";
+        SetSource(editor, ""); Click(window, "插入语句");
+        Require(ScriptSyntax.Parse(Source(editor)).Single().Words[3] == "修罗九"
+            && Get<TextBlock>(window, "CommandHelp").Text.Contains("本周", StringComparison.Ordinal), "修罗指定难度与周记录说明");
+        Save(window, Path.Combine(output, "shura-editor.png"));
         commands.SelectedItem = "读取存档名称";
         SetSource(editor, "");
         editor.CaretPosition = editor.Document.ContentStart.GetInsertionPosition(LogicalDirection.Forward);
@@ -432,6 +459,109 @@ internal static class Program
 
     private static async Task UntilAsync(Func<bool> condition)
     { using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15)); while (!condition()) await Task.Delay(20, timeout.Token); await Dispatcher.Yield(DispatcherPriority.ApplicationIdle); }
+    /// <summary>快捷面板使用虚构窗口客户端验证参数、拖入预览和独立控制，不连接真实账号。</summary>
+    private static async Task CheckWindowScriptsAsync(string output)
+    {
+        var firstClient = new WindowClient();
+        using var first = new WindowScriptWindow(firstClient, "虚构窗口甲", new("材料两次", "刷取每日材料,天空顶,地狱四,2次", 3));
+        first.Show(); await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Require(Get<TextBox>(first, "Speed").Text == "3" && Get<TextBox>(first, "Target").Text == "2次", "拖入参数及倍率保留");
+        Click(first, "开始"); await UntilAsync(() => firstClient.LastScript is not null);
+        Require(firstClient.LastScript!.Speed == 3 && firstClient.LastScript.Source.EndsWith("2次", StringComparison.Ordinal), "快捷运行提交当前参数");
+        Click(first, "暂停"); await UntilAsync(() => firstClient.Paused);
+        Click(first, "继续"); await UntilAsync(() => !firstClient.Paused);
+        Click(first, "停止"); await UntilAsync(() => !firstClient.Running);
+        Save(first, Path.Combine(output, "window-script-default.png"));
+        Require(first.FindName("Cards") is null && first.FindName("CardName") is null, "快捷卡片和保存入口已移除");
+        Save(first, Path.Combine(output, "window-script-material.png"));
+
+        var secondClient = new WindowClient();
+        using var second = new WindowScriptWindow(secondClient, "虚构窗口乙");
+        second.Show(); await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Require(Equals(Get<ComboBox>(second, "ShuraDifficulty").SelectedItem, "修罗九"), "新建窗口修罗默认九档");
+        second.AcceptScript(new("零件", "刷取每日材料,天空顶,冲刺,-1"));
+        var difficulty = Get<ComboBox>(second, "Difficulty");
+        Require(!difficulty.IsEditable && difficulty.Items.Count == 10 && Equals(difficulty.SelectedItem, "神难")
+            && Get<TextBox>(second, "Target").Text == "-1", "旧语句拖入后选择神难，并保留持续刷零件目标");
+        second.AcceptScript(firstClient.LastScript!);
+        Click(second, "开始"); await UntilAsync(() => secondClient.LastScript is not null);
+        Require(secondClient.LastScript!.Source == firstClient.LastScript.Source && !firstClient.Running, "拖入同一操作可交给另一窗口，控制状态独立");
+        second.AcceptScript(new("方案片段", "修罗刷图,$难度", 2, new() { ["难度"] = "修罗八" }));
+        Require(Equals(Get<ComboBox>(second, "Operation").SelectedItem, "修罗刷图") && Equals(Get<ComboBox>(second, "ShuraDifficulty").SelectedItem, "修罗八"), "带常量操作展开后仍保留所选难度");
+        Require(Get<ComboBox>(second, "Operation").Items.Count == 3 && second.FindName("Source") is null, "仅保留三个操作，不显示语句片段编辑框");
+        second.AcceptScript(new("连续操作", "刷取每日材料,天空顶,地狱四,2次\n修罗刷图,修罗八"));
+        Require(Get<StackPanel>(second, "SequenceFields").IsVisible && Get<ItemsControl>(second, "SequenceList").Items.Count == 2, "多条语句以具体操作列表展示");
+        Save(second, Path.Combine(output, "window-script-operations.png"));
+        Click(second, "重新选择");
+        Get<ComboBox>(second, "Operation").SelectedItem = "修罗刷图";
+        Save(second, Path.Combine(output, "window-script-shura.png"));
+        first.Close(); second.Close();
+    }
+
+    /// <summary>穿过实际窗口选择入口检查独立最小化，并用自有窗口验证关窗取消、确认及自动收尾。</summary>
+    private static async Task CheckWindowControlsAsync(string output)
+    {
+        var repository = new SqliteGameProfileRepository(Path.Combine(output, "window-controls-fake.db"));
+        await repository.InitializeAsync();
+        await repository.CreateAsync("独立窗口甲", "mock-window-controls", "fake");
+        var account = (await repository.ListScriptAccountsAsync()).Single();
+        await using var launcher = new LauncherModule(repository, new FakeRuntime());
+        await launcher.StartAsync(account.Id);
+        await using var manager = new WindowScriptManager(launcher, new FakeExecutor(), repository);
+        var endpoint = new WindowScriptEndpoint(manager);
+        var parent = new Window { Title = "虚构账号面板", Width = 340, Height = 200, ShowInTaskbar = false };
+        parent.Show();
+        await WindowScriptPicker.OpenAsync(parent, endpoint, profile: account.Id);
+        var panel = System.Windows.Application.Current.Windows.OfType<WindowScriptWindow>().Single();
+        parent.WindowState = WindowState.Minimized;
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Require(panel.Owner is null && panel.IsVisible && panel.WindowState == WindowState.Normal, "账号面板最小化时快捷脚本保持显示");
+        await WindowScriptPicker.OpenAsync(parent, endpoint, profile: account.Id);
+        Require(System.Windows.Application.Current.Windows.OfType<WindowScriptWindow>().Count() == 1, "同一窗口复用已有快捷面板");
+        panel.Close(); parent.Close();
+
+        var decision = false; var prompted = 0; var closed = false;
+        var game = new Window { Title = "虚构运行窗口", Width = 300, Height = 180, ShowInTaskbar = false };
+        _ = new WindowCloseGuard(game, () => Task.FromResult<string?>("脚本正在运行，确定关闭？"), _ => { prompted++; return decision; });
+        game.Closed += (_, _) => closed = true;
+        game.Show(); game.Close();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Require(game.IsVisible && !closed && prompted == 1, "取消关闭保留游戏及运行现场");
+        decision = true; game.Close(); await UntilAsync(() => closed);
+        Require(prompted == 2, "确认后实际关闭且不重复询问");
+
+        var empty = new Window { Width = 300, Height = 180, ShowInTaskbar = false };
+        _ = new WindowCloseGuard(empty, () => Task.FromResult<string?>(null), _ => throw new InvalidOperationException("空闲窗口不应确认"));
+        var emptyClosed = false; empty.Closed += (_, _) => emptyClosed = true;
+        empty.Show(); empty.Close(); await UntilAsync(() => emptyClosed);
+        var automatic = new Window { Width = 300, Height = 180, ShowInTaskbar = false };
+        var guard = new WindowCloseGuard(automatic, () => throw new InvalidOperationException("自动收尾不应查询"), _ => throw new InvalidOperationException("自动收尾不应确认"));
+        automatic.Show(); guard.Approve(); automatic.Close();
+        Require(!automatic.IsVisible, "受信任的自动关窗不被提示阻塞");
+
+        var delayed = new Window { Width = 300, Height = 180, ShowInTaskbar = false };
+        var answer = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0; var questions = 0;
+        var delayedGuard = new WindowCloseGuard(delayed, () => { reads++; return answer.Task; }, _ => { questions++; return false; });
+        delayed.Show(); delayed.Close(); delayed.Close();
+        answer.TrySetResult("还有游戏运行，确定关闭？"); await UntilAsync(() => questions == 1);
+        Require(reads == 1 && delayed.IsVisible, "读取状态期间重复关窗只询问一次");
+        delayedGuard.Approve(); delayed.Close();
+    }
+    private sealed class WindowClient : IWindowScriptClient
+    {
+        public WindowScriptRequest? LastScript;
+        public bool Running, Paused;
+        public Task<WindowScriptReply> SendAsync(string action, WindowScriptRequest? script = null, CancellationToken token = default)
+        {
+            if (action == "run") { LastScript = script; Running = true; }
+            if (action == "pause") Paused = true;
+            if (action == "continue") Paused = false;
+            if (action == "stop") { Running = false; Paused = false; }
+            return Task.FromResult(new WindowScriptReply(new(LastScript?.Name ?? "尚未运行", Running, Paused, Paused, [])));
+        }
+    }
+
     private static T Get<T>(Window window, string name) where T : FrameworkElement => (T)window.FindName(name);
     private static void Click(Window window, string label) => Button(window, label).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
     private static Button Button(DependencyObject root, string label) => Children<Button>(root).Single(button => Equals(button.Content, label));

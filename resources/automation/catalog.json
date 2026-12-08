@@ -1,0 +1,19 @@
+{
+  "version": 4,
+  "usage": "loot-recognition",
+  "shared": "shared/catalog.json",
+  "maps": [
+    {
+      "map": "天空顶",
+      "catalog": "maps/sky-top/catalog.json"
+    },
+    {
+      "map": "修罗地图",
+      "catalog": "maps/shura/catalog.json"
+    },
+    {
+      "map": "苍木道",
+      "catalog": "maps/cangmu/catalog.json"
+    }
+  ]
+}

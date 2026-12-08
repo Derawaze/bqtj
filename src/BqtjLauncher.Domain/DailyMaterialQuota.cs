@@ -10,6 +10,25 @@ public sealed record MaterialQuotaLine(string Text, bool IsGreen);
 public sealed record MaterialQuota(int Collected, int Limit, bool IsGreen)
 {
     public bool IsFull => Limit > 0 && Collected >= Limit && IsGreen;
+
+    /// <summary>单项拾取上限只读取指定材料行；不同计数或重复冲突交回观察层重读。</summary>
+    public static MaterialQuota? Parse(IReadOnlyList<MaterialQuotaLine> lines, string material)
+    {
+        MaterialQuota? result = null;
+        foreach (var line in lines)
+        {
+            var text = string.Concat(line.Text.Normalize(NormalizationForm.FormKC).Where(character => !char.IsWhiteSpace(character)));
+            if (!text.Contains(material, StringComparison.Ordinal)) continue;
+            // 每日计数紧随材料名，后面的“总上限190/500”属于另一口径，不参与每日完成判断。
+            var match = Regex.Match(text, Regex.Escape(material) + @"\(?(\d+)/(\d+)(?!\d)");
+            if (!match.Success || !int.TryParse(match.Groups[1].Value, out var current)
+                || !int.TryParse(match.Groups[2].Value, out var limit) || limit <= 0) return null;
+            var quota = new MaterialQuota(current, limit, line.IsGreen);
+            if (result is not null && result != quota) return null;
+            result = quota;
+        }
+        return result;
+    }
 }
 
 /// <summary>天空顶的两项独立目标；冷冻宝石/守护宝石合并计数，冥王图鉴单独计数。</summary>

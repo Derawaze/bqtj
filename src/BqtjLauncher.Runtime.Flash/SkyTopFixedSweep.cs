@@ -24,6 +24,44 @@ internal static class SkyTopFixedSweep
             boxes.Max(box => box.Y + box.Height) - top + 20);
     }
 
+    /// <summary>从相邻武器和装备中选画面范围最大的一堆；同样大时选离人物近的，零散单件不绕路。</summary>
+    internal static ScriptRect? PartsPickupArea(IReadOnlyList<SkyTopDropVision.Drop> visible, ScriptRect? player)
+    {
+        var remaining = visible.Where(drop => drop.Kind is SkyTopDropVision.DropKind.Weapon or SkyTopDropVision.DropKind.Equipment)
+            .Select(drop => drop.Bounds).ToList();
+        ScriptRect? best = null;
+        var bestSize = 0;
+        var bestDistance = int.MaxValue;
+        while (remaining.Count > 0)
+        {
+            var group = new List<ScriptRect> { remaining[^1] };
+            remaining.RemoveAt(remaining.Count - 1);
+            for (var next = 0; next < group.Count; next++)
+            {
+                var box = group[next];
+                var nearby = new ScriptRect(box.X - 48, box.Y - 26, box.Width + 96, box.Height + 52);
+                for (var index = remaining.Count - 1; index >= 0; index--)
+                {
+                    if (!SkyTopSceneVision.Intersects(nearby, remaining[index])) continue;
+                    group.Add(remaining[index]);
+                    remaining.RemoveAt(index);
+                }
+            }
+            if (group.Count == 1) continue;
+            var left = group.Min(box => box.X); var top = group.Min(box => box.Y);
+            var area = new ScriptRect(left, top, group.Max(box => box.X + box.Width) - left,
+                group.Max(box => box.Y + box.Height) - top);
+            var size = area.Width * area.Height;
+            var distance = player is { } hero
+                ? Math.Abs(area.X + area.Width / 2 - hero.X - hero.Width / 2)
+                    + Math.Abs(area.Y + area.Height / 2 - hero.Y - hero.Height / 2)
+                : 0;
+            if (size < bestSize || size == bestSize && distance >= bestDistance) continue;
+            best = area; bestSize = size; bestDistance = distance;
+        }
+        return best is { } pile ? new(pile.X - 12, pile.Y - 12, pile.Width + 24, pile.Height + 24) : null;
+    }
+
     /// <summary>必须靠近画面边缘，且一次已确认短按后人物不再移动；出口仍平移时不能把镜头跟随误当碰壁。</summary>
     internal static bool AtBoundary(ScriptRect? before, ScriptRect? oldExit, ScriptRect? after, ScriptRect? newExit, bool horizontal)
     {
@@ -36,19 +74,23 @@ internal static class SkyTopFixedSweep
         return true;
     }
 
-    /// <summary>人物相对出口的位移消除镜头平移；两个轴分别用短按实测，不能按系统倍率直接猜速度。</summary>
-    internal static double Speed(ScriptRect before, ScriptRect oldExit, ScriptRect after, ScriptRect newExit, bool horizontal, int milliseconds)
+    /// <summary>人物相对出口中心的位移消除镜头平移。只接受与本次按键方向一致的位移，排除箭头旋转抖动。</summary>
+    internal static double? MeasuredSpeed(ScriptRect before, ScriptRect oldExit, ScriptRect after, ScriptRect newExit, char key, int milliseconds)
     {
-        var delta = horizontal ? after.X - newExit.X - before.X + oldExit.X : after.Y - newExit.Y - before.Y + oldExit.Y;
-        if (Math.Abs(delta) < 5) throw new InvalidOperationException("固定扫取未确认人物移动，请检查游戏是否暂停或按键被遮挡。");
-        return Math.Clamp(Math.Abs(delta) / (double)milliseconds, .15, 2);
+        var horizontal = key is 'A' or 'D';
+        var delta = Center(after) - Center(newExit) - Center(before) + Center(oldExit);
+        var forward = key is 'W' or 'A' ? -delta : delta;
+        return forward >= 5 ? Math.Clamp(forward / milliseconds, .15, 2) : null;
+
+        double Center(ScriptRect rect) => horizontal ? rect.X + rect.Width / 2d : rect.Y + rect.Height / 2d;
     }
 
-    /// <summary>先靠近可见材料的左上侧，再只扫右、下、左一轮；右移在原两倍覆盖上增加20%，下降保持原首行间距。</summary>
-    internal static IReadOnlyList<Pulse> Build(ScriptRect hero, Settings settings, double speedX, double speedY, ScriptRect area)
+    /// <summary>靠近掉落区左上侧，再扫右、下、左一轮。每日材料横向多扫一段，装备堆只扫本身的宽度。</summary>
+    internal static IReadOnlyList<Pulse> Build(ScriptRect hero, Settings settings, double speedX, double speedY, ScriptRect area,
+        double horizontalCoverage = 2.4)
     {
         var x = hero.X + hero.Width / 2d; var y = hero.Y + hero.Height / 2d;
-        var left = area.X; var right = area.X + area.Width * 2.4;
+        var left = area.X; var right = area.X + area.Width * horizontalCoverage;
         var steps = new List<Pulse>();
         var rows = Math.Max(1, (int)Math.Ceiling(area.Height / (double)settings.RowSpacing));
         var lower = area.Y + area.Height / (double)rows;

@@ -15,6 +15,126 @@ public sealed class ScriptProgramTests : IDisposable
     public ScriptProgramTests() => Directory.CreateDirectory(_root);
 
     [Fact]
+    public void ShuraSupportsExplicitDifficultyAndInheritsOnlyASerialSaveContext()
+    {
+        var account = Account("甲");
+        var program = Compile(Plan("启动存档,甲,存档5\n修罗刷图,修罗九\n刷取每日材料,天空顶,地狱四,1次\n修罗刷图,甲,存档6,最高可选"), [account]);
+        Assert.Equal(5, program.Commands[1].SaveNumber);
+        Assert.Equal(9, program.Commands[1].Shura!.Difficulty);
+        Assert.Null(program.Commands[1].Farming);
+        Assert.Equal(5, program.Commands[2].SaveNumber);
+        Assert.Equal(6, program.Commands[3].SaveNumber);
+        Assert.Null(program.Commands[3].Shura!.Difficulty);
+    }
+
+    [Theory]
+    [InlineData("修罗刷图,修罗九")]
+    [InlineData("并行开始\n启动存档,甲,存档5\n修罗刷图,修罗九\n并行结束")]
+    [InlineData("修罗刷图,甲,存档5,修罗十")]
+    public void ShuraRejectsAmbiguousContextOrAnUnconfirmedDifficulty(string source)
+        => Assert.Throws<InvalidDataException>(() => Compile(Plan(source), [Account("甲")]));
+
+    [Fact]
+    public void ShuraPendingSaveUpdatesTheInheritedSelectionAndKeepsTheDifficulty()
+    {
+        var account = Account("甲");
+        var plan = Plan("启动存档,甲,待选择存档\n修罗刷图,修罗九");
+        var preview = new ScriptProgramCompiler([], [account], []).Compile(plan, allowSaveSelection: true);
+        var configured = AccountDailyPlans.ApplySelection(plan, Assert.Single(AccountDailyPlans.RequiredSelections(preview)), 5);
+        Assert.EndsWith("修罗刷图,修罗九", configured.Source);
+        Assert.All(Compile(configured, [account]).Commands, command => Assert.Equal(5, command.SaveNumber));
+    }
+
+    [Fact]
+    public async Task ShuraUsesTheExistingWindowAndHandsTheSameSaveToMaterialsAndDaily()
+    {
+        var f = await FixtureAsync(); await using var launcher = f.Launcher;
+        await launcher.StartAsync(f.Accounts[0].Id);
+        var manual = Assert.Single(f.Runtime.Sessions);
+        var executor = new Executor { CanShura = true, CanFarm = true, InSave = true, CheckSystemPanel = true };
+        await using var coordinator = new ScriptCoordinator(launcher, executor);
+        await coordinator.RunAsync(Compile(Plan("日常操作,甲,存档5\n修罗刷图,修罗九\n刷取每日材料,天空顶,地狱四,1次\n日常操作,甲,存档5"), f.Accounts));
+        Assert.All(coordinator.Updates, update => Assert.Equal(ScriptRunState.Completed, update.State));
+        Assert.Same(manual, Assert.Single(f.Runtime.Sessions));
+        Assert.Equal(1, executor.ExitCount);
+        Assert.Single(executor.EnteredSaves);
+        Assert.Equal(5, Assert.Single(executor.Shuras).Save);
+        Assert.Equal(5, Assert.Single(executor.Farms).Save);
+        Assert.Equal(2, executor.Dailies.Count);
+        Assert.Equal(1, executor.DismissCount);
+        Assert.Equal(0, manual.CloseCount);
+        Assert.False(manual.Locked); Assert.Equal(1m, manual.Speed.Value);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task EveryOperationUsesItsPlanSpeedAndRestoresTheWindowSpeed(int speed)
+    {
+        var f = await FixtureAsync(); await using var launcher = f.Launcher;
+        var executor = new Executor
+        {
+            CanShura = true,
+            CanFarm = true,
+            ReadSpeed = id => f.Runtime.Sessions.Single(session => session.ProfileId == id).Speed.Value
+        };
+        var plan = Plan("读取存档名称,甲\n日常操作,甲,存档1\n修罗刷图,修罗八\n刷取每日材料,天空顶,地狱四,1次\n退出存档,甲");
+        Assert.Equal(2m, plan.Speed); plan.Speed = speed;
+        var program = Compile(plan, f.Accounts);
+        Assert.All(program.Commands, command => Assert.Equal(speed, command.Speed));
+        await using var coordinator = new ScriptCoordinator(launcher, executor);
+        await coordinator.RunAsync(program);
+        Assert.All(coordinator.Updates, update => Assert.Equal(ScriptRunState.Completed, update.State));
+        Assert.All(executor.ObservedSpeeds, observed => Assert.Equal(speed, observed.Speed));
+        Assert.Contains(executor.ObservedSpeeds, observed => observed.Operation == "修罗");
+        Assert.Contains(executor.ObservedSpeeds, observed => observed.Operation == "材料");
+        Assert.Contains(executor.ObservedSpeeds, observed => observed.Operation == "读取名称");
+        Assert.Equal(1m, Assert.Single(f.Runtime.Sessions).Speed.Value);
+    }
+
+    [Fact]
+    public async Task CalledPlanUsesItsOwnSpeedAndFollowingRootOperationRestoresTheRootPlanSpeed()
+    {
+        var f = await FixtureAsync(); await using var launcher = f.Launcher;
+        var executor = new Executor
+        {
+            CanShura = true,
+            CanFarm = true,
+            ReadSpeed = id => f.Runtime.Sessions.Single(session => session.ProfileId == id).Speed.Value
+        };
+        var root = Plan("日常操作,甲,存档1\n调用,修罗子方案\n日常操作,甲,存档1"); root.Speed = 3;
+        var child = Plan("修罗刷图,甲,存档1,修罗八\n刷取每日材料,天空顶,地狱四,1次", "修罗子方案"); child.Speed = 1;
+        await using var coordinator = new ScriptCoordinator(launcher, executor);
+        await coordinator.RunAsync(Compile(root, f.Accounts, child));
+        Assert.All(coordinator.Updates, update => Assert.Equal(ScriptRunState.Completed, update.State));
+        Assert.All(executor.ObservedSpeeds.Where(observed => observed.Operation == "runOfficialDaily"), observed => Assert.Equal(3m, observed.Speed));
+        Assert.All(executor.ObservedSpeeds.Where(observed => observed.Operation is "修罗" or "材料"), observed => Assert.Equal(1m, observed.Speed));
+        Assert.Equal(2, executor.Dailies.Count); Assert.Single(executor.Shuras); Assert.Single(executor.Farms);
+        Assert.Equal(1m, Assert.Single(f.Runtime.Sessions).Speed.Value);
+    }
+
+    [Fact]
+    public async Task ShuraCompletionKeepsTheUnclearedStageSummaryVisible()
+    {
+        var f = await FixtureAsync(); await using var launcher = f.Launcher;
+        var executor = new Executor { CanShura = true, ShuraSummary = "修罗完成：最低难度仍未通关1关，已保存存档；未通关：虚构关卡" };
+        await using var coordinator = new ScriptCoordinator(launcher, executor);
+        await coordinator.RunAsync(Compile(Plan("修罗刷图,甲,存档1,修罗八"), f.Accounts));
+        var update = Assert.Single(coordinator.Updates);
+        Assert.Equal(ScriptRunState.Completed, update.State); Assert.Equal(executor.ShuraSummary, update.Stage);
+    }
+    [Fact]
+    public async Task MissingShuraCapabilityFailsBeforeTakingOverOrStartingAWindow()
+    {
+        var f = await FixtureAsync(); await using var launcher = f.Launcher;
+        var executor = new Executor(); await using var coordinator = new ScriptCoordinator(launcher, executor);
+        var program = Compile(Plan("修罗刷图,甲,存档5,修罗九"), f.Accounts);
+        await Assert.ThrowsAsync<NotSupportedException>(() => coordinator.RunAsync(program));
+        Assert.Empty(f.Runtime.Sessions); Assert.Equal(0, executor.BeginCount);
+    }
+
+    [Fact]
     public async Task FarmingUsesTheFrozenAccountPresidentSettingForEverySave()
     {
         var fixture = await FixtureAsync(); await using var launcher = fixture.Launcher;
@@ -310,6 +430,58 @@ public sealed class ScriptProgramTests : IDisposable
     }
 
     [Fact]
+    public async Task MaterialCheckpointSurvivesCoordinatorStopAndIsSeparateForEachStatementAndFreshRun()
+    {
+        var f = await FixtureAsync(); await using var launcher = f.Launcher;
+        var executor = new Executor { CanFarm = true };
+        await using var coordinator = new ScriptCoordinator(launcher, executor);
+        DailyMaterialFarmProgress? saved = null; DailyMaterialFarmProgress? second = null;
+        var calls = 0;
+        executor.FarmingAction = (_, options, token) =>
+        {
+            calls++;
+            if (calls == 1)
+            { saved = options.Progress; saved!.Completed = 3; coordinator.Stop(); token.ThrowIfCancellationRequested(); }
+            else if (calls == 2) { Assert.Same(saved, options.Progress); Assert.Equal(3, options.Progress!.Completed); }
+            else if (calls == 3) { second = options.Progress; Assert.NotSame(saved, second); Assert.Equal(0, second!.Completed); }
+            else { Assert.NotSame(saved, options.Progress); Assert.NotSame(second, options.Progress); Assert.Equal(0, options.Progress!.Completed); }
+            return Task.CompletedTask;
+        };
+        var program = Compile(Plan("刷取每日材料,甲,存档5,天空顶,地狱四,5次\n刷取每日材料,甲,存档5,天空顶,地狱四,2次"), f.Accounts);
+        await coordinator.RunAsync(program); Assert.True(coordinator.CanContinue);
+        await coordinator.ContinueAsync(); Assert.Equal(3, calls);
+        await coordinator.RunAsync(program); Assert.Equal(5, calls);
+    }
+
+    [Fact]
+    public async Task ParallelMaterialsKeepIndependentCountersWhenOnlyOneAccountRetries()
+    {
+        var f = await FixtureAsync(); await using var launcher = f.Launcher;
+        var executor = new Executor { CanFarm = true };
+        await using var coordinator = new ScriptCoordinator(launcher, executor);
+        var seen = new ConcurrentDictionary<Guid, DailyMaterialFarmProgress>();
+        var calls = new ConcurrentDictionary<Guid, int>();
+        executor.FarmingAction = (session, options, _) =>
+        {
+            var attempt = calls.AddOrUpdate(session.ProfileId, 1, (_, previous) => previous + 1);
+            if (session.ProfileId == f.Accounts[0].Id)
+            {
+                if (attempt == 1)
+                { seen[session.ProfileId] = options.Progress!; options.Progress!.Completed = 2; throw new InvalidOperationException("虚构：材料中断"); }
+                Assert.Same(seen[session.ProfileId], options.Progress); Assert.Equal(2, options.Progress!.Completed);
+            }
+            else { seen[session.ProfileId] = options.Progress!; options.Progress!.Completed = 7; }
+            return Task.CompletedTask;
+        };
+        var program = Compile(Plan("并行开始\n刷取每日材料,甲,存档5,天空顶,地狱四,5次\n刷取每日材料,乙,存档1,天空顶,地狱四,10次\n并行结束"), f.Accounts);
+        await coordinator.RunAsync(program);
+        Assert.NotSame(seen[f.Accounts[0].Id], seen[f.Accounts[1].Id]);
+        await coordinator.ContinueAsync();
+        Assert.Equal(2, calls[f.Accounts[0].Id]); Assert.Equal(1, calls[f.Accounts[1].Id]);
+        Assert.Equal(7, seen[f.Accounts[1].Id].Completed);
+    }
+
+    [Fact]
     public async Task StopWhileManuallyPausedReleasesResourcesAndContinueUsesTheSameSnapshot()
     {
         var f = await FixtureAsync(); await using var launcher = f.Launcher;
@@ -363,19 +535,26 @@ public sealed class ScriptProgramTests : IDisposable
         Assert.All(coordinator.Updates, update => Assert.Equal(ScriptRunState.Completed, update.State));
     }
 
-    [Fact]
-    public async Task FailedBranchKeepsItsWindowAndOtherBranchCompletesButParentDoesNotAdvance()
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(true, 1)]
+    public async Task FailedBranchKeepsItsWindowAndOtherBranchCompletesButParentDoesNotAdvance(bool failEnteringSave, int concurrency)
     {
         var f = await FixtureAsync(); await using var launcher = f.Launcher;
-        var executor = new Executor { Fail = f.Accounts[0].Id }; await using var coordinator = new ScriptCoordinator(launcher, executor);
+        var executor = new Executor { Fail = f.Accounts[0].Id, FailEnteringSave = failEnteringSave }; await using var coordinator = new ScriptCoordinator(launcher, executor);
         var a = Plan("日常操作,甲,存档5\n关闭窗口,甲", "甲日常");
         var b = Plan("日常操作,乙,存档1\n关闭窗口,乙", "乙日常");
         var root = Plan("并行开始\n调用,甲日常\n调用,乙日常\n并行结束\n日常操作,乙,存档8");
+        root.ConcurrentAccounts = concurrency;
         await coordinator.RunAsync(Compile(root, f.Accounts, a, b));
         Assert.DoesNotContain(executor.Dailies, item => item.Save == 8);
         Assert.Equal(0, f.Runtime.Sessions.Single(session => session.ProfileId == f.Accounts[0].Id).CloseCount);
         Assert.Equal(1, f.Runtime.Sessions.Single(session => session.ProfileId == f.Accounts[1].Id).CloseCount);
-        Assert.Contains(coordinator.Updates, update => update.State == ScriptRunState.Paused);
+        Assert.Single(executor.Dailies, item => item.Account == f.Accounts[1].Id && item.Save == 1);
+        Assert.All(coordinator.Updates.Where(update => update.ProfileId == f.Accounts[0].Id), update => Assert.Equal(ScriptRunState.Paused, update.State));
+        Assert.All(coordinator.Updates.Where(update => update.ProfileId == f.Accounts[1].Id && update.TaskIndex < 4), update => Assert.Equal(ScriptRunState.Completed, update.State));
+        Assert.True(coordinator.CanContinue);
     }
 
     [Fact]
@@ -548,18 +727,38 @@ public sealed class ScriptProgramTests : IDisposable
     }
     private sealed class Executor : IScriptExecutor
     {
+        public Func<Guid, decimal>? ReadSpeed;
+        public ConcurrentQueue<(string Operation, decimal Speed)> ObservedSpeeds { get; } = new();
+        private decimal ObserveSpeed(AutomationGameSession session, string operation)
+        {
+            var speed = ReadSpeed?.Invoke(session.ProfileId) ?? 2m;
+            ObservedSpeeds.Enqueue((operation, speed)); return speed;
+        }
         public bool CanFarm;
+        public bool CanShura;
+        public string? ShuraSummary;
         public bool SupportsDailyMaterialFarming => CanFarm;
+        public bool SupportsShuraFarming => CanShura;
+        public ConcurrentQueue<(Guid Account, int? Save)> Shuras { get; } = new();
+        public Task FarmShuraAsync(AutomationGameSession session, ShuraFarmOptions options,
+            Action<string, ScriptRunState> stage, CancellationToken token)
+        {
+            if (CheckSystemPanel && SystemPanels.ContainsKey(session.ProfileId)) throw new InvalidOperationException("系统面板挡住修罗入口");
+            ObserveSpeed(session, "修罗"); Shuras.Enqueue((session.ProfileId, session.CurrentSave));
+            if (ShuraSummary is not null) stage(ShuraSummary, ScriptRunState.Running);
+            return Task.CompletedTask;
+        }
         public ConcurrentQueue<int> EnteredSaves { get; } = new();
         public ConcurrentQueue<(Guid Account, int? Save)> Farms { get; } = new();
         public ConcurrentQueue<bool> PresidentModes { get; } = new();
+        public Func<AutomationGameSession, DailyMaterialFarmOptions, CancellationToken, Task>? FarmingAction;
         public Task FarmDailyMaterialsAsync(AutomationGameSession session, DailyMaterialFarmOptions options,
             Action<string, ScriptRunState> stage, CancellationToken token)
         {
             if (CheckSystemPanel && SystemPanels.ContainsKey(session.ProfileId)) throw new InvalidOperationException("系统面板挡住地图");
-            Farms.Enqueue((session.ProfileId, session.CurrentSave));
+            ObserveSpeed(session, "材料"); Farms.Enqueue((session.ProfileId, session.CurrentSave));
             PresidentModes.Enqueue(options.HasPresident);
-            return Task.CompletedTask;
+            return FarmingAction?.Invoke(session, options, token) ?? Task.CompletedTask;
         }
         public bool CheckSystemPanel;
         public Action<Guid>? BeforeDaily;
@@ -572,6 +771,7 @@ public sealed class ScriptProgramTests : IDisposable
         { ContinuationCleanups.Enqueue(session.ProfileId); return DismissSystemAsync(session, stage, token); }
         public ConcurrentQueue<(Guid Account, int Save)> Dailies { get; } = new();
         public int Barrier, Maximum, ExitCount, BeginCount, EndCount; public Guid? Fail;
+        public bool FailEnteringSave;
         public decimal ScanSpeed; public TaskCompletionSource? Hold; public bool InSave;
         public Task<bool> IsInSaveAsync(AutomationGameSession session, CancellationToken token) => Task.FromResult(InSave);
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -582,7 +782,13 @@ public sealed class ScriptProgramTests : IDisposable
         public Task ReleaseAsync(AutomationGameSession session) => Task.CompletedTask;
         public async Task ExecuteAsync(AutomationGameSession session, ScriptDefinition definition, ScriptPlanTask task, SpeedMultiplier speed, Action<string, ScriptRunState> stage, CancellationToken token)
         {
-            if (definition.Flow[0].Type == "enterSave") EnteredSaves.Enqueue(task.SaveNumber);
+            ObserveSpeed(session, definition.Flow[0].Type);
+            if (definition.Flow[0].Type == "enterSave")
+            {
+                EnteredSaves.Enqueue(task.SaveNumber);
+                if (FailEnteringSave && Fail == session.ProfileId)
+                    throw new InvalidOperationException("未读取到存档" + task.SaveNumber + "，请确认存档已创建后继续。");
+            }
             if (definition.Flow[0].Type != "runOfficialDaily") return;
             BeforeDaily?.Invoke(session.ProfileId);
             if (CheckSystemPanel && SystemPanels.ContainsKey(session.ProfileId)) throw new InvalidOperationException("系统面板挡住助理");
@@ -604,7 +810,8 @@ public sealed class ScriptProgramTests : IDisposable
         { return ReadAsync(session, token); }
         private async Task<IReadOnlyList<SaveSlot>> ReadAsync(AutomationGameSession session, CancellationToken token)
         {
-            ScanSpeed = (await session.ApplySpeedAsync(SpeedMultiplier.Create(2), token)).Value;
+            ScanSpeed = ObserveSpeed(session, "读取名称");
+            await Task.CompletedTask;
             return Enumerable.Range(1, 8).Select(number => new SaveSlot(number, "虚构档" + number)).ToArray();
         }
     }

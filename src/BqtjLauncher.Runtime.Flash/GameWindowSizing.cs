@@ -2,6 +2,14 @@ namespace BqtjLauncher.Runtime.Flash;
 
 public static class GameWindowSizing
 {
+    /// <summary>100%档位允许多出一个像素留边，少一个像素就会使原生宿主整档降到99%。</summary>
+    internal static bool IsClientAreaFitted(int width, int height, int targetWidth, int targetHeight, bool requireFullViewport)
+    {
+        var minimumOffset = requireFullViewport ? 0 : -1;
+        return width >= targetWidth + minimumOffset && width <= targetWidth + 1
+            && height >= targetHeight + minimumOffset && height <= targetHeight + 1;
+    }
+
     /// <summary>计算当前客户区在请求倍率内能够完整容纳的最大等比倍率。</summary>
     public static decimal CalculateContainedScale(
         int clientWidth,

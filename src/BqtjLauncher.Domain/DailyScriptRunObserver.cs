@@ -30,7 +30,7 @@ public sealed class DailyScriptRunObserver
         if (_started && fresh && valid && _startedProgress is not null
             && (progress!.Total != _startedProgress.Total || progress.Completed < _startedProgress.Completed))
             throw new InvalidOperationException("进度倒退或总数变化，请重新建立观测运行。");
-        // 暂停或中间漏读不抹掉已观察的历史；最终连续绿勾确认仍由gate单独检查帧间隔。
+        // 暂停或中间漏读不抹掉已观察的历史；最终连续绿色状态标记确认仍由gate单独检查帧间隔。
         var advanced = fresh && valid && _previous is not null && _previous.Completed < _previous.Total
             && progress!.Total == _previous.Total && progress.Completed > _previous.Completed;
         if (advanced) _gate.ConfirmObservedProgressAdvance();

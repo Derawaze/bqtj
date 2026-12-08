@@ -39,6 +39,7 @@ public sealed class ScriptPlan
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Name { get; set; } = "新方案";
     public string ScriptId { get; set; } = "official-daily";
+    // 各操作统一以所属方案倍率为准；2倍仅为新方案默认值，不能覆盖用户自定义倍率。
     public decimal Speed { get; set; } = 2;
     public int ConcurrentAccounts { get; set; }
     public List<ScriptPlanTask> Tasks { get; set; } = [];

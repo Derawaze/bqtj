@@ -36,24 +36,24 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>用户选择保存位置后后台生成摘要包；取消不产生文件，不自动上传。</summary>
+    /// <summary>用户选择保存位置后后台检查网络并生成摘要包；取消不产生文件，不自动上传。</summary>
     private async void ExportDiagnostics_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new SaveFileDialog
         {
-            Title = "保存诊断包（仅环境信息与脱敏日志摘要）",
+            Title = "保存诊断包",
             Filter = "ZIP 诊断包|*.zip",
             DefaultExt = ".zip",
             FileName = $"Bqtj-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip",
         };
         if (dialog.ShowDialog(this) != true) return;
         ExportDiagnosticsButton.IsEnabled = false;
-        _viewModel.StatusText = "正在生成诊断包…";
+        _viewModel.StatusText = "正在检查网络并生成诊断包，最多约45秒…";
         try
         {
-            var count = await Task.Run(() => DiagnosticBundleExporter.Export(
-                DiagnosticBundleExporter.LogDirectory, dialog.FileName, _viewModel.CurrentLauncherVersion));
-            _viewModel.StatusText = $"诊断包已保存（{count} 份日志摘要）：{dialog.FileName}。请附上复现步骤和发生时间。";
+            var count = await DiagnosticBundleExporter.ExportAsync(
+                DiagnosticBundleExporter.LogDirectory, dialog.FileName, _viewModel.CurrentLauncherVersion);
+            _viewModel.StatusText = $"诊断包已保存（网络检查、{count} 份日志摘要）：{dialog.FileName}。请附上复现步骤和发生时间。";
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -72,6 +72,11 @@ public partial class MainWindow : Window
         _accountEditor = accountEditor;
         _scripts = scripts;
         DataContext = viewModel;
+        _ = new BqtjLauncher.Runtime.Flash.WindowCloseGuard(this, async () =>
+        {
+            var count = await _viewModel.RunningGameCountAsync();
+            return count > 0 ? $"还有{count}个游戏窗口正在运行。关闭账号面板会关闭这些窗口并停止脚本。确定关闭？" : null;
+        }, warning => MessageBox.Show(this, warning, "关闭账号面板", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes);
         if (_scripts is not null)
         {
             _scripts.SelectSaveAsync = SelectSaveAsync;
@@ -94,6 +99,12 @@ public partial class MainWindow : Window
         _scriptWindow.Show();
         if (_scriptWindow.WindowState == WindowState.Minimized) _scriptWindow.WindowState = WindowState.Normal;
         _scriptWindow.Activate();
+    }
+
+    private async void WindowScript_Click(object sender, RoutedEventArgs args)
+    {
+        try { await WindowScriptPicker.OpenAsync(this, _scripts?.WindowScripts, profile: _viewModel.SelectedProfile?.Id); }
+        catch (Exception error) { _viewModel.StatusText = error.Message; }
     }
 
     private void SelectedProfile_Changed(object? sender, PropertyChangedEventArgs args)

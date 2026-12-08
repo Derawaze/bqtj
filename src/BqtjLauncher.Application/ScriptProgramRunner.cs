@@ -6,14 +6,17 @@ namespace BqtjLauncher.Application;
 /// <summary>解释冻结的语句树；窗口由根运行持有，子方案之间复用，同账号不交错输入。</summary>
 internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecutor executor,
     Action<ScriptCommand, ScriptRunState, string> report, Action<Guid, IReadOnlyList<SaveSlot>> scanned,
-    ScriptRunControl control, ConcurrentDictionary<int, bool> completed, ConcurrentDictionary<Guid, Guid> knownSessions)
+    ScriptRunControl control, ConcurrentDictionary<int, bool> completed, ConcurrentDictionary<Guid, Guid> knownSessions,
+    ConcurrentDictionary<int, DailyMaterialFarmProgress> materialProgress)
 {
     private readonly ConcurrentDictionary<Guid, AccountLease> _leases = new();
     private IReadOnlyList<ScriptCommand> _commands = [];
+    private WindowScriptTarget? _windowTarget;
 
     public async Task RunAsync(CompiledScript program, CancellationToken token)
     {
         _commands = program.Commands;
+        _windowTarget = program.WindowTarget;
         using var parallel = new SemaphoreSlim(program.ConcurrentAccounts == 0
             ? Math.Max(1, program.Commands.Select(command => command.Account.Id).Distinct().Count()) : program.ConcurrentAccounts);
         var begun = false;
@@ -98,9 +101,12 @@ internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecut
                 token.ThrowIfCancellationRequested();
                 await parallel.WaitAsync(token).ConfigureAwait(false); entered = true;
                 await control.WaitAsync(token).ConfigureAwait(false);
-                var session = await launcher.AcquireAutomationSessionAsync(id, token).ConfigureAwait(false);
+                var session = _windowTarget is null
+                    ? await launcher.AcquireAutomationSessionAsync(id, token).ConfigureAwait(false)
+                    : await launcher.AcquireWindowScriptAsync(_windowTarget, token).ConfigureAwait(false);
                 if (session is null)
                 {
+                    if (_windowTarget is not null) throw new InvalidOperationException("这个窗口正在执行其他脚本。");
                     parallel.Release(); entered = false;
                     report(command, ScriptRunState.Waiting, "账号窗口正在被其他脚本控制，等待释放");
                     await Task.Delay(500, token).ConfigureAwait(false); continue;
@@ -112,7 +118,17 @@ internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecut
                 await ScriptCoordinator.LockWhenReadyAsync(session, token).ConfigureAwait(false);
                 var resumed = knownSessions.TryGetValue(id, out var previousId) && previousId == session.Id;
                 knownSessions[id] = session.Id;
-                if (session.WasExisting && !resumed)
+                if (_windowTarget is not null)
+                {
+                    // 快捷入口沿用用户已经进入的存档，不退出选档，也不把未知档号当作主档。
+                    // 同一语句、同一窗口的重玩过渡可能没有存档界面特征，由刷关执行器确认新画面。
+                    var replaying = materialProgress.TryGetValue(command.Index, out var progress) && progress.SessionId == session.Id
+                        && (progress.Phase == DailyMaterialFarmPhase.Replay || progress.ReplayConfirmationSent);
+                    if (!replaying && !await executor.IsInSaveAsync(session, (value, state) => report(command, state, value), token).ConfigureAwait(false))
+                        throw new InvalidOperationException("请先在这个窗口进入存档。");
+                    lease.SaveNumber = 0; lease.SafeToExit = false; lease.AllowTakeoverSwitch = false;
+                }
+                else if (session.WasExisting && !resumed)
                 {
                     // 交还用户后可能手动切过档，旧档号不能当作当前身份；重新从选档确认目标。
                     lease.SaveNumber = await executor.IsInSaveAsync(session, token).ConfigureAwait(false) ? 0 : null;
@@ -132,6 +148,7 @@ internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecut
             report(command, ScriptRunState.Running, "执行语句");
             Action<string, ScriptRunState> stage = (value, state) => report(command, state, value);
             await control.WaitAsync(token).ConfigureAwait(false);
+            string? completionDetail = null;
             switch (command.Operation)
             {
                 case "读取存档名称":
@@ -154,7 +171,18 @@ internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecut
                     lease.SafeToExit = false;
                     // 权益来自本次冻结的账号快照，不写入方案常量或复制到每个存档。
                     await executor.FarmDailyMaterialsAsync(lease.Session,
-                        command.Farming! with { HasPresident = command.Account.HasPresident }, stage, token).ConfigureAwait(false);
+                        command.Farming! with
+                        {
+                            HasPresident = command.Account.HasPresident,
+                            Speed = command.Speed,
+                            Progress = materialProgress.GetOrAdd(command.Index, _ => new())
+                        }, stage, token).ConfigureAwait(false);
+                    break;
+                case "修罗刷图":
+                    await EnsureSaveAsync(lease, command.SaveNumber, stage, token).ConfigureAwait(false);
+                    lease.SafeToExit = false;
+                    await executor.FarmShuraAsync(lease.Session, command.Shura!, (value, state) =>
+                    { completionDetail = value; stage(value, state); }, token).ConfigureAwait(false);
                     break;
                 case "退出存档":
                     if (lease.SaveNumber.HasValue)
@@ -172,7 +200,7 @@ internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecut
                     lease.SaveNumber = command.SaveNumber; lease.SafeToExit = command.LegacyDefinition!.Flow.Any(step => step.Type is "officialDaily" or "waitOfficialCompletion");
                     break;
             }
-            report(command, ScriptRunState.Completed, command.Operation == "日常操作" ? "官方日常已完成并自动保存，窗口保留" : "语句完成，窗口保留");
+            report(command, ScriptRunState.Completed, completionDetail ?? (command.Operation == "日常操作" ? "官方日常已完成并自动保存，窗口保留" : "语句完成，窗口保留"));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         { report(command, ScriptRunState.Stopped, "外部操作已停止，游戏内置脚本可能仍在运行"); throw; }
@@ -186,7 +214,7 @@ internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecut
         var next = _commands.FirstOrDefault(item => item.Index > command.Index && item.Account.Id == command.Account.Id
             && !completed.ContainsKey(item.Index));
         if (next is null || next.Operation == "关闭窗口") return;
-        if (next.SaveNumber == command.SaveNumber && next.Operation is "日常操作" or "启动存档" or "刷取每日材料")
+        if (next.SaveNumber == command.SaveNumber && next.Operation is "日常操作" or "启动存档" or "刷取每日材料" or "修罗刷图")
             await executor.DismissDailyPanelsAsync(lease.Session, stage, token).ConfigureAwait(false);
         else
         {
@@ -207,7 +235,7 @@ internal sealed class ScriptProgramRunner(LauncherModule launcher, IScriptExecut
         lease.AllowTakeoverSwitch = false;
     }
 
-    /// <summary>会话已按账号ID绑定；同档日常、刷材料直接衔接，仅档号不同时退出并选档。</summary>
+    /// <summary>会话已按账号ID绑定；同档日常、材料和修罗直接衔接，仅档号不同时退出并选档。</summary>
     private async Task EnsureSaveAsync(AccountLease lease, int number, Action<string, ScriptRunState> stage, CancellationToken token)
     {
         if (lease.SaveNumber == number) return;

@@ -115,6 +115,38 @@ public sealed class LauncherModule : IAsyncDisposable
         finally { _gate.Release(); }
     }
 
+    /// <summary>快捷脚本只取得已存在的精确窗口；窗口关闭、替换或被占用时不新开账号。</summary>
+    public async Task<AutomationGameSession?> AcquireWindowScriptAsync(WindowScriptTarget target, CancellationToken token = default)
+    {
+        await _gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (!_sessionsByProfile.TryGetValue(target.ProfileId, out var session) || session.Id != target.SessionId || session.Completion.IsCompleted)
+                throw new InvalidOperationException("窗口已关闭或被替换，请重新选择。");
+            if (!_automationOwners.TryAdd(session.Id, 0)) return null;
+            return new(session, cancel => CloseAutomationSessionAsync(target.ProfileId, session, cancel),
+                _automationMemory.GetOrAdd(session.Id, _ => new()), () => _automationOwners.TryRemove(session.Id, out _), true);
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>列出本面板持有的可接管窗口，显示名只用于选择，绑定始终使用会话身份。</summary>
+    public async Task<IReadOnlyList<ScriptWindowInfo>> GetScriptWindowsAsync(CancellationToken token = default)
+    {
+        await _gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var windows = new List<ScriptWindowInfo>();
+            foreach (var session in _sessionsByProfile.Values.Where(item => !item.Completion.IsCompleted))
+            {
+                var profile = await RequireProfileAsync(session.ProfileId, token).ConfigureAwait(false);
+                windows.Add(new(new(session.ProfileId, session.Id), profile.DisplayName, (session as IAutomationGameSession)?.ContainerProcessId ?? 0));
+            }
+            return windows;
+        }
+        finally { _gate.Release(); }
+    }
+
     /// <summary>共享启动互斥且不限制账号数量，保持面板重复启动行为与脚本跳过行为各自明确。</summary>
     private async Task<IGameSession?> StartSessionAsync(
         Guid profileId, bool skipExisting, CancellationToken cancellationToken)

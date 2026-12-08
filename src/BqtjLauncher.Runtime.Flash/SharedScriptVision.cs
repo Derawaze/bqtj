@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -20,6 +21,15 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
     public bool SupportsBattleAi => HasProtocol(5);
     public bool SupportsBattleAiRise => HasProtocol(6);
     public bool SupportsQuotaCounter => HasProtocol(7);
+    public bool SupportsBackgroundHover => HasProtocol(8);
+    public bool SupportsTextInput => HasProtocol(9);
+
+    /// <summary>文字以UTF-8编码走原有定向管道；不改变系统焦点、输入法或剪贴板。</summary>
+    public async Task TypeTextAsync(AutomationWindowTarget target, string text, CancellationToken token)
+    {
+        if (!SupportsTextInput) throw new NotSupportedException("创建官方辅助脚本需要协议9视觉组件。");
+        await RequestAsync("text", target, default, 0, Convert.ToHexString(Encoding.UTF8.GetBytes(text)), token).ConfigureAwait(false);
+    }
 
     private bool HasProtocol(int minimum)
     {
@@ -99,7 +109,7 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
                         Math.Max(1, (box[2].GetInt32() + scale - 1) / scale),
                         Math.Max(1, (box[3].GetInt32() + scale - 1) / scale)), line.GetProperty("score").GetDouble()));
             }
-        return new(snapshotId == 0 ? response.Id : snapshotId, response.CapturedAt, lines);
+        return new(snapshotId == 0 ? response.Id : snapshotId, response.CapturedAt, lines) { Timing = response.Timing };
     }
 
     /// <summary>按字符数加权比较同帧双底色OCR；分差不足两百分点时保留白底，避免微小波动翻转相近汉字。</summary>
@@ -124,7 +134,7 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
     {
         var full = new ScriptRect(0, 0, 950, 600);
         var response = await RequestAsync("pixels", target, full, 0, null, token).ConfigureAwait(false);
-        return new(new(response.Id, response.CapturedAt, []), DecodePixels(response, full));
+        return new(new(response.Id, response.CapturedAt, []) { Timing = response.Timing }, DecodePixels(response, full));
     }
 
     public async Task<ScriptPixels> PixelsAsync(AutomationWindowTarget target, ScriptRect region, long snapshotId, CancellationToken token)
@@ -165,8 +175,17 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
     public async Task ClickAsync(AutomationWindowTarget target, int x, int y, CancellationToken token)
         => _ = await RequestAsync("click", target, new(x, y, 0, 0), 0, null, token).ConfigureAwait(false);
 
+    public async Task ClickAsync(AutomationWindowTarget target, int x, int y, Action sending, CancellationToken token)
+        => _ = await RequestAsync("click", target, new(x, y, 0, 0), 0, null, token, sending).ConfigureAwait(false);
+
     public async Task MovePointerAsync(AutomationWindowTarget target, int x, int y, CancellationToken token)
         => _ = await RequestAsync("hover", target, new(x, y, 0, 0), 0, null, token).ConfigureAwait(false);
+
+    public async Task HoverInBackgroundAsync(AutomationWindowTarget target, int x, int y, CancellationToken token)
+        => _ = await RequestAsync("hover-background", target, new(x, y, 0, 0), 0, null, token).ConfigureAwait(false);
+
+    public async Task ClearBackgroundHoverAsync(AutomationWindowTarget target, CancellationToken token)
+        => _ = await RequestAsync("hover-end", target, new(0, 0, 0, 0), 0, null, token).ConfigureAwait(false);
 
     /// <summary>短脉冲回执代表按键已释放；取消时等待回执再交还窗口，防止遗留移动状态。</summary>
     public async Task HoldKeyAsync(AutomationWindowTarget target, char key, int milliseconds, CancellationToken token)
@@ -209,11 +228,11 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
         token.ThrowIfCancellationRequested();
     }
 
-    private sealed record Reply(long Id, long CapturedAt, string Json, string? Pixels);
+    private sealed record Reply(long Id, long CapturedAt, string Json, string? Pixels, ScriptVisionTiming? Timing);
 
     /// <summary>请求编号匹配回执；取消或通信超时终止视觉进程，避免迟到输入在下次任务中执行。</summary>
     private async Task<Reply> RequestAsync(string command, AutomationWindowTarget target, ScriptRect region,
-        long snapshot, string? extra, CancellationToken token)
+        long snapshot, string? extra, CancellationToken token, Action? sending = null)
     {
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -226,6 +245,12 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
             token.ThrowIfCancellationRequested();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(command is "key" or "keys" or "battle-ai" or "battle-ai-rise" ? CancellationToken.None : token);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            if (sending is not null)
+            {
+                timeout.Token.ThrowIfCancellationRequested();
+                // 已取得管道，即将开始发送；回执不明时由调用方按画面续跑。
+                sending();
+            }
             try
             {
                 await _worker.StandardInput.WriteLineAsync(line.AsMemory(), timeout.Token).ConfigureAwait(false);
@@ -236,11 +261,13 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
                     throw new IOException("视觉组件回执不匹配。");
                 if (reply[2] == "error")
                 {
-                    throw CreateFailure(reply[3]);
+                    throw CreateFailure(reply[3], reply.Length > 4 ? ParseTiming(reply[^1]) : null);
                 }
                 if (reply.Length < 5) throw new IOException("视觉回执不完整。");
+                var timingIndex = command == "pixels" ? 6 : 5;
                 return new(id, long.Parse(reply[3], System.Globalization.CultureInfo.InvariantCulture),
-                    Encoding.UTF8.GetString(Convert.FromHexString(reply[4])), reply.Length > 5 ? reply[5] : null);
+                    Encoding.UTF8.GetString(Convert.FromHexString(reply[4])), command == "pixels" && reply.Length > 5 ? reply[5] : null,
+                    reply.Length > timingIndex ? ParseTiming(reply[timingIndex]) : null);
             }
             catch (OperationCanceledException) { StopWorker(); throw; }
             catch (IOException) { StopWorker(); throw; }
@@ -248,8 +275,21 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
         finally { _gate.Release(); }
     }
 
+    /// <summary>诊断数据追加在原回执末尾，旧组件的短回执保持原有含义。</summary>
+    internal static ScriptVisionTiming? ParseTiming(string field)
+    {
+        const string prefix = "timing=";
+        if (!field.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        var values = field.AsSpan(prefix.Length);
+        var split = values.IndexOf(',');
+        if (split < 0 || !long.TryParse(values[..split], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var capture)
+            || !long.TryParse(values[(split + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var recognition)
+            || capture < -1 || recognition < -1 || (capture, recognition) == (-1, -1)) return null;
+        return new(capture >= 0 ? capture : null, recognition >= 0 ? recognition : null);
+    }
+
     /// <summary>保留原有异常类别及提示，另附固定原生错误码供诊断；未知正文不写入日志。</summary>
-    internal static InvalidOperationException CreateFailure(string code)
+    internal static InvalidOperationException CreateFailure(string code, ScriptVisionTiming? timing = null)
     {
         InvalidOperationException error = code is "target-hidden" or "target-size"
             ? new ScriptTargetUnavailableException("游戏窗口最小化、隐藏或尺寸变化；等待950×600画面恢复后继续")
@@ -259,13 +299,19 @@ public sealed class SharedScriptVision(string componentDirectory) : IScriptVisio
                 "target-changed" => "本次游戏窗口已退出或被替换。",
                 "snapshot" => "本次截图已被替换，请重新观察。",
                 "controller-connect" => "视觉组件未能连接游戏画面，已暂停并保留窗口。",
+                "controller-connect-timeout" => "连接游戏画面超时，已暂停并保留窗口。",
                 "capture" => "未能取得游戏截图，已暂停并保留窗口。",
+                "capture-timeout" => "获取游戏截图超时，已暂停并保留窗口。",
                 "recognition" => "画面识别任务失败，已暂停并保留窗口。",
+                "recognition-timeout" => "画面识别超时，已暂停并保留窗口。",
+                "background-hover-unavailable" => "当前游戏窗口暂不支持后台限额读取。",
                 _ => "视觉操作失败，已暂停并保留游戏窗口。"
             });
         error.Data["ScriptVisionCode"] = code is "capture" or "controller-connect" or "component" or "component-api" or "component-cpu" or "coordinates"
             or "image" or "input-uncertain" or "protocol" or "recognition" or "recognition-detail" or "snapshot"
-            or "target-changed" or "target-hidden" or "target-size" or "vision" or "vision-timeout" ? code : "unknown";
+            or "capture-timeout" or "recognition-timeout" or "controller-connect-timeout"
+            or "target-changed" or "target-hidden" or "target-size" or "vision" or "vision-timeout" or "background-hover-unavailable" ? code : "unknown";
+        if (timing is not null) error.Data["ScriptVisionTiming"] = timing;
         return error;
     }
 

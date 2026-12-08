@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 [CmdletBinding()]
 param([Parameter(Mandatory)][string] $LauncherArchivePath,
       [Parameter(Mandatory)][string] $ComponentArchivePath,
@@ -52,26 +52,33 @@ $marker2 = Join-Path $root 'scripts/plans/.built-ins-v2'
 [IO.File]::WriteAllText($marker2,'2',[Text.UTF8Encoding]::new($false))
 $defaults = Join-Path $root 'scripts/config/account-daily-created.json'
 [IO.File]::WriteAllText($defaults,'["20000000-0000-0000-0000-000000000001"]',[Text.UTF8Encoding]::new($false))
-$preserved = @($plan,$plan2,$custom,$catalog,$globals,$marker,$marker2,$defaults)
+# 旧资源可留在安装目录，新程序优先使用新索引；更新器不删除用户安装中的旧文件。
+$legacy = Join-Path $root 'scripts/resources/loot/catalog.json'
+[void][IO.Directory]::CreateDirectory((Split-Path $legacy -Parent))
+[IO.File]::WriteAllText($legacy, 'legacy-resource-kept', [Text.UTF8Encoding]::new($false))
+$userOptions = Join-Path $root 'scripts/config/user-options.json'
+[IO.File]::WriteAllText($userOptions,'{"preferredMap":"天空顶"}',[Text.UTF8Encoding]::new($false))
+$preserved = @($plan,$plan2,$custom,$catalog,$globals,$marker,$marker2,$defaults,$legacy,$userOptions)
 $before = @($preserved | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
 Merge-Archive $LauncherArchivePath -StripLauncherRoot
 Merge-Archive $ComponentArchivePath
 if ($ScriptArchivePath) {
     # 独立脚本包不含运行时生成的plans/config/catalog，拒绝任何额外覆盖路径。
-    $allowed = @('scripts/README.md', 'scripts/official-daily/script.json') + @(Get-ChildItem -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'resources/automation/sky-top') -File | ForEach-Object { 'scripts/resources/loot/' + $_.Name })
+    $resourceRoot = Join-Path (Split-Path $PSScriptRoot -Parent) 'resources/automation'
+    $allowed = @('scripts/README.md', 'scripts/official-daily/script.json') + @(Get-ChildItem -LiteralPath $resourceRoot -File -Recurse | ForEach-Object { 'scripts/resources/automation/' + [IO.Path]::GetRelativePath($resourceRoot, $_.FullName).Replace([char]92, [char]47) })
     $scriptsZip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ScriptArchivePath).Path)
     try {
         $names = @($scriptsZip.Entries | Where-Object Name | ForEach-Object { $_.FullName.Replace([char]92, [char]47) })
         if ($names.Count -ne $allowed.Count -or @($names | Where-Object { $_ -notin $allowed }).Count -or @($allowed | Where-Object { $_ -notin $names }).Count) { throw '独立脚本包清单不匹配。' }
     } finally { $scriptsZip.Dispose() }
-    $loot = Join-Path $root 'scripts/resources/loot/catalog.json'
+    $loot = Join-Path $root 'scripts/resources/automation/catalog.json'
     [IO.File]::WriteAllText($loot, 'outdated-resource')
     Merge-Archive $ScriptArchivePath
-    if ((Get-Content -LiteralPath $loot -Raw | ConvertFrom-Json).version -ne 3) { throw '独立脚本更新未替换资源规则。' }
+    if ((Get-Content -LiteralPath $loot -Raw | ConvertFrom-Json).version -ne 4) { throw '独立脚本更新未替换资源规则。' }
 }
 $after = @($preserved | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
 if (($before -join ',') -ne ($after -join ',')) { throw '覆盖更新改变了用户方案或用户脚本。' }
 if (!(Test-Path -LiteralPath (Join-Path $root 'BqtjLauncher.Desktop.exe')) -or
     !(Test-Path -LiteralPath (Join-Path $root 'components/automation/BqtjScriptVision.exe'))) { throw '组件没有直接落到主程序目录下的标准位置。' }
-Write-Output 'PASS: 组件直接解压到EXE目录可用；两次合并更新保留v1/v2方案、全局常量、默认日常初始化记录、模板标记、名称资料及自定义脚本；可独立合并更新脚本资源。'
+Write-Output 'PASS: 组件直接解压到EXE目录可用；两次合并更新保留v1/v2方案、全局常量、默认日常初始化记录、模板标记、自定义配置、名称资料及自定义脚本；可独立合并更新脚本资源。'
 Write-Output $root

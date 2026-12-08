@@ -25,11 +25,16 @@ public partial class ScriptManagerWindow : Window, IDisposable
     private bool _editing = true;
     private bool _dirty;
     private bool _refreshingAccounts;
+    private System.Windows.Point _windowDragStart;
+    private bool _editorDragReady;
 
     public ScriptManagerWindow(ScriptWorkspace workspace)
     {
         _workspace = workspace;
         InitializeComponent();
+        UpdateMaterialDifficulties();
+        ShuraDifficulty.ItemsSource = ShuraFarmOptions.Difficulties;
+        ShuraDifficulty.SelectedIndex = 0;
         SourceEditor.Document = new FlowDocument { PagePadding = new Thickness(8) };
         SourceEditor.SizeChanged += (_, _) => UpdatePageWidth();
         CommandsList.ItemsSource = ScriptSyntax.Operations.Where(operation => operation is not ("并行结束" or "方案设置")).ToArray();
@@ -113,9 +118,9 @@ public partial class ScriptManagerWindow : Window, IDisposable
                 .Select(plan => new SubPlanChoice(plan, _workspace.Plans.Count(other => other.Name == plan.Name) > 1 ? plan.Name + " [" + plan.Id.ToString("N")[..6] + "]" : plan.Name)).ToArray();
             if (SubPlans.Items.Count > 0) SubPlans.SelectedIndex = 0;
             ProgressList.ItemsSource = _workspace.Coordinator.Updates;
-            RunIdentity.Text = string.IsNullOrEmpty(_workspace.Coordinator.RunningName) ? "尚未开始运行。保存后可点击运行方案。"
-                : $"本次快照：{_workspace.Coordinator.RunningName}\n" + (_workspace.Coordinator.IsPaused ? "手动暂停 · 继续当前语句，已完成语句不重跑"
-                    : _workspace.Coordinator.IsRunning ? "执行中 · 编辑不会改变本次运行" : _workspace.Coordinator.CanContinue ? "运行已中断 · 可继续本次快照，重试未完成语句" : "本轮已结束 · 结果保留供查看");
+            RunIdentity.Text = string.IsNullOrEmpty(_workspace.Coordinator.RunningName) ? "保存方案后即可运行。"
+                : $"运行方案：{_workspace.Coordinator.RunningName}\n" + (_workspace.Coordinator.IsPaused ? "手动暂停 · 点击继续接着运行"
+                    : _workspace.Coordinator.IsRunning ? "执行中 · 修改下次运行生效" : _workspace.Coordinator.CanContinue ? "已中断 · 点击继续重试未完成语句" : "运行结束");
             StartButton.IsEnabled = !_workspace.IsBusy;
             StopButton.IsEnabled = _workspace.IsBusy;
             PauseButton.IsEnabled = _workspace.Coordinator.CanPause;
@@ -143,7 +148,7 @@ public partial class ScriptManagerWindow : Window, IDisposable
             if (plan.Version == 2 && !source.Contains("方案设置,", StringComparison.Ordinal))
                 source = $"方案设置,子方案,{(plan.IsSubPlan ? "是" : "否")}\n方案设置,面板可见,{(plan.ShowOnDashboard ? "是" : "否")}\n" + source;
             SetSource(source);
-            ValidationText.Text = plan.Version == 1 ? "旧版方案保留账号并行语义。点击“复制方案”转换为中文顺序语句，再安排并行。" : "";
+            ValidationText.Text = plan.Version == 1 ? "旧版方案可直接运行，日常方案可复制编辑。" : "";
             _dirty = false;
 
         }
@@ -151,8 +156,8 @@ public partial class ScriptManagerWindow : Window, IDisposable
         SetMode(edit && plan.Version == 2);
         Workspace_Changed(this, EventArgs.Empty);
         Status.Text = plan.IsBuiltIn
-            ? "内置模板可直接编辑；首次使用请配置账号常量，修改会保存在这个方案中。"
-            : "双击方案或编辑区继续编辑；保存后可在右侧查看本次运行。";
+            ? "选好账号或填写账号常量后，即可使用模板。"
+            : "双击方案或编辑区可修改内容。";
     }
 
     private string ImportLegacy(ScriptPlan plan)
@@ -173,7 +178,7 @@ public partial class ScriptManagerWindow : Window, IDisposable
     private async Task<bool> ConfirmSaveAsync()
     {
         if (!_dirty) return true;
-        var choice = MessageBox.Show(this, "当前方案尚未保存，是否确认保存？\n是：保存后继续；否：不保存继续；取消：留在当前方案。",
+        var choice = MessageBox.Show(this, "是否保存当前方案的修改？",
             "保存方案", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
         return choice == MessageBoxResult.No || choice == MessageBoxResult.Yes && await SaveAsync();
     }
@@ -195,7 +200,7 @@ public partial class ScriptManagerWindow : Window, IDisposable
             copy.AccountBindings[alias] = account.Id;
         }
         LoadPlan(copy, true); _dirty = true;
-        Status.Text = "副本可以编辑；旧版任务复制为顺序语句，需要并行时请插入并行块。";
+        Status.Text = "副本已创建，可继续编辑。";
     }
     private async void Plan_Changed(object sender, SelectionChangedEventArgs args)
     {
@@ -225,10 +230,10 @@ public partial class ScriptManagerWindow : Window, IDisposable
         SaveButton.IsEnabled = ValidateButton.IsEnabled = _plan.Version == 2;
         SyncReferences.IsEnabled = _editing;
         EditorState.Text = _editing
-            ? "编辑草稿 · 普通语句顺序执行；并行块中的账号分支同时运行。"
+            ? "编辑中 · 语句按顺序执行，并行块可同时运行多个账号。"
             : (_dirty || !_workspace.Plans.Any(plan => plan.Id == _plan.Id)
-                ? "未保存草稿 · 只读预览；右侧监控独立，点击“编辑方案”继续修改。"
-                : $"已保存方案：{_plan.Name} · 语句只读，点击“编辑方案”可修改。");
+                ? "尚未保存 · 点击编辑方案继续修改。"
+                : "已保存 · 点击编辑方案可修改。");
         Highlight();
     }
     private void Edit_Click(object sender, RoutedEventArgs args) => SetMode(true);
@@ -355,7 +360,7 @@ public partial class ScriptManagerWindow : Window, IDisposable
         try
         {
             _workspace.SaveGlobalConstants(GlobalConstantsText.Text);
-            Status.Text = "全局常量已保存，所有方案下次运行生效；本方案同名值优先。";
+            Status.Text = "全局常量已保存，下次运行生效。";
         }
         catch (Exception error) { ValidationText.Text = error.Message; }
     }
@@ -379,7 +384,7 @@ public partial class ScriptManagerWindow : Window, IDisposable
             _workspace.Save(plan, SyncReferences.IsChecked == true);
             LoadPlan(plan, false);
             ValidationText.Text = validationError ?? "";
-            Status.Text = validationError is null ? "方案已保存；右侧已切换为本次运行监控。" : "草稿已保存，校验未通过；运行前请修正。";
+            Status.Text = validationError is null ? "方案已保存。" : "草稿已保存，请修正错误后运行。";
             return true;
         }
         catch (Exception error) { ValidationText.Text = error.Message; return false; }
@@ -395,16 +400,16 @@ public partial class ScriptManagerWindow : Window, IDisposable
             Workspace_Changed(this, EventArgs.Empty);
             await running;
             Workspace_Changed(this, EventArgs.Empty);
-            Status.Text = "本次运行已结束；查看右侧逐条结果。";
+            Status.Text = "运行结束，结果见右侧。";
         }
         catch (OperationCanceledException) { Status.Text = "已取消选择存档，脚本未启动。"; }
         catch (Exception error) { ValidationText.Text = error.Message; Status.Text = "方案未启动：" + error.Message; }
     }
-    private void Stop_Click(object sender, RoutedEventArgs args) { _workspace.Stop(); Status.Text = "停止外部操作；游戏内置脚本可能仍在运行。"; }
+    private void Stop_Click(object sender, RoutedEventArgs args) { _workspace.Stop(); Status.Text = "已停止，游戏内脚本和自动战斗可能继续。"; }
     private void Pause_Click(object sender, RoutedEventArgs args)
     {
         _workspace.Coordinator.Pause();
-        Status.Text = "已暂停外部操作；游戏内置脚本和自动战斗可能仍在运行。点击继续可从当前步骤恢复。";
+        Status.Text = "已暂停，点击继续接着运行。";
     }
     private async void Continue_Click(object sender, RoutedEventArgs args)
     {
@@ -412,7 +417,7 @@ public partial class ScriptManagerWindow : Window, IDisposable
         {
             var continuing = _workspace.Coordinator.ContinueAsync();
             Workspace_Changed(this, EventArgs.Empty);
-            Status.Text = "继续本次运行快照；已完成语句不重跑。";
+            Status.Text = "继续未完成的语句。";
             await continuing;
             Workspace_Changed(this, EventArgs.Empty);
         }
@@ -449,29 +454,97 @@ public partial class ScriptManagerWindow : Window, IDisposable
         if (Accounts.SelectedItem is not ScriptAccount account || SaveSlots.SelectedItem is not SaveChoice selected) return;
         var names = ((IEnumerable<SaveChoice>)SaveSlots.ItemsSource).Select(save => new SaveSlot(save.Number, save.Number == selected.Number ? SaveName.Text.Trim() : save.Name)).ToArray();
         _workspace.SetSaveNames(account.Id, names);
-        Status.Text = "存档名称已校正，存档号与运行快照不变。";
+        Status.Text = "存档名称已更新。";
     }
+    private void FarmingMap_Changed(object sender, SelectionChangedEventArgs args)
+    {
+        if (FarmingDifficulty is not null) UpdateMaterialDifficulties();
+    }
+
+    private string SelectedMaterialMap => ((ComboBoxItem)FarmingMap.SelectedItem).Content.ToString()!;
+    private void UpdateMaterialDifficulties()
+    {
+        var choices = DailyMaterialFarmOptions.DifficultiesFor(SelectedMaterialMap);
+        FarmingDifficulty.ItemsSource = choices;
+        FarmingDifficulty.SelectedItem = choices[^1];
+    }
+
     private void Command_Changed(object sender, SelectionChangedEventArgs args)
     {
         if (CommandHelp is null) return;
         var operation = CommandsList.SelectedItem as string;
         AccountParameters.Visibility = operation is "调用" or "并行开始" ? Visibility.Collapsed : Visibility.Visible;
-        SaveParameters.Visibility = operation is "日常操作" or "启动存档" or "刷取每日材料" ? Visibility.Visible : Visibility.Collapsed;
+        SaveParameters.Visibility = operation is "日常操作" or "启动存档" or "刷取每日材料" or "修罗刷图" ? Visibility.Visible : Visibility.Collapsed;
         CallParameters.Visibility = operation == "调用" ? Visibility.Visible : Visibility.Collapsed;
         FarmingParameters.Visibility = operation == "刷取每日材料" ? Visibility.Visible : Visibility.Collapsed;
+        ShuraParameters.Visibility = operation == "修罗刷图" ? Visibility.Visible : Visibility.Collapsed;
         DailyParameters.Visibility = operation == "日常操作" ? Visibility.Visible : Visibility.Collapsed;
+        // 命令说明只介绍用途；执行细节放在开发文档中，参数规则由表单和校验提示说明。
         CommandHelp.Text = operation switch
         {
-            "日常操作" => "进入指定存档，优先运行日常操作复制，其次日常操作。可填写游戏内脚本名；完成仍需本次进度变化和标题绿勾，保存由游戏执行。",
-            "读取存档名称" => "读取八档名称，临时二倍速，完成保留窗口供同次方案继续使用。",
-            "启动存档" => "进入指定存档并保留，不自动启动日常。",
-            "刷取每日材料" => "天空顶正常模式，默认二倍速。战后N/W同时关闭AI并上升，黄点辅助判断到顶；W最多1.5秒。第8轮起且通关首屏无材料才查双限额。需协议7组件，当前供开发联调。",
-            "退出存档" => "退出当前角色并确认，随后回到选档入口。",
-            "关闭窗口" => "关闭本次运行已接管或创建的精确账号窗口。",
-            "调用" => "插入已保存子方案；改名可选择同步全部引用。",
-            _ => "插入并行块，将不同账号的子方案放在块内；同账号任务放进同一子方案。"
+            "日常操作" => "进入指定存档，运行游戏内日常脚本并自动保存。",
+            "读取存档名称" => "读取并更新账号的8个存档名称。",
+            "启动存档" => "进入指定存档。",
+            "刷取每日材料" => "刷满、指定次数，或在天空顶填 -1 持续刷零件。",
+            "退出存档" => "退出当前存档，返回游戏首页。",
+            "修罗刷图" => "按所选难度刷完全部修罗，跳过本周已达到该难度的关卡，结束后领奖并保存。",
+            "关闭窗口" => "关闭该账号的游戏窗口。",
+            "调用" => "运行选中的子方案。",
+            _ => "让不同账号的语句或子方案同时运行。"
         };
     }
+    /// <summary>冻结语句及所属方案倍率/常量；账号和存档在落点窗口确定，不修改保存的原方案。</summary>
+    private WindowScriptRequest WindowRequest(bool selection)
+    {
+        var plan = ReadPlan();
+        var constants = ScriptSyntax.ParseConstants(_workspace.ReadGlobalConstants());
+        foreach (var pair in plan.Constants) constants[pair.Key] = pair.Value;
+        string source;
+        if (selection)
+        {
+            source = SourceEditor.Selection.Text;
+            if (string.IsNullOrWhiteSpace(source)) throw new InvalidDataException("请先选中要运行的语句。");
+        }
+        else source = (string?)CommandsList.SelectedItem switch
+        {
+            "刷取每日材料" => ScriptSyntax.Statement("刷取每日材料", SelectedMaterialMap, (string)FarmingDifficulty.SelectedItem, FarmingTarget.Text.Trim()),
+            "修罗刷图" => ScriptSyntax.Statement("修罗刷图", (string)ShuraDifficulty.SelectedItem),
+            "日常操作" => string.IsNullOrWhiteSpace(OfficialDailyName.Text) ? "日常操作" : ScriptSyntax.Statement("日常操作", OfficialDailyName.Text.Trim()),
+            _ => throw new InvalidDataException("这个命令请在方案中运行。")
+        };
+        return new(selection ? plan.Name + " · 所选语句" : (string)CommandsList.SelectedItem, source, plan.Speed, constants);
+    }
+
+    private void WindowDrag_Start(object sender, MouseButtonEventArgs args)
+    {
+        _windowDragStart = args.GetPosition(this);
+        var point = SourceEditor.GetPositionFromPoint(args.GetPosition(SourceEditor), false);
+        // 从已有选区内部拖动才发起脚本拖放，正常拉选文本时保持编辑器行为。
+        _editorDragReady = sender == SourceEditor && !SourceEditor.Selection.IsEmpty && point is not null
+            && point.CompareTo(SourceEditor.Selection.Start) >= 0 && point.CompareTo(SourceEditor.Selection.End) <= 0;
+    }
+    private void WindowScript_Drag(object sender, System.Windows.Input.MouseEventArgs args)
+    {
+        var offset = args.GetPosition(this) - _windowDragStart;
+        // 使用WPF自身的拖放阈值，在编辑器默认文本拖放启动前接住选中的脚本片段。
+        if (args.LeftButton != MouseButtonState.Pressed
+            || Math.Abs(offset.X) < SystemParameters.MinimumHorizontalDragDistance && Math.Abs(offset.Y) < SystemParameters.MinimumVerticalDragDistance
+            || sender == SourceEditor && !_editorDragReady) return;
+        if (sender == CommandsList && CommandsList.SelectedItem is not ("日常操作" or "刷取每日材料" or "修罗刷图")) return;
+        try
+        {
+            var request = WindowRequest(sender == SourceEditor);
+            args.Handled = true; _editorDragReady = false;
+            DragDrop.DoDragDrop((DependencyObject)sender, new DataObject(WindowScriptRequest.DragFormat, JsonSerializer.Serialize(request)), DragDropEffects.Copy);
+        }
+        catch (Exception error) { Status.Text = error.Message; }
+    }
+    private async void RunSelection_Click(object sender, RoutedEventArgs args)
+    {
+        try { await WindowScriptPicker.OpenAsync(this, _workspace.WindowScripts, WindowRequest(true)); }
+        catch (Exception error) { Status.Text = error.Message; }
+    }
+
     private void Insert_Click(object sender, RoutedEventArgs args)
     {
         try
@@ -497,7 +570,9 @@ public partial class ScriptManagerWindow : Window, IDisposable
                 _plan.AccountBindings[alias] = account.Id;
                 line = operation == "刷取每日材料"
                     ? ScriptSyntax.Statement(operation, alias, "存档" + (((SaveChoice?)SaveSlots.SelectedItem)?.Number ?? 1),
-                        ((ComboBoxItem)FarmingMap.SelectedItem).Content.ToString()!, FarmingDifficulty.Text.Trim(), FarmingTarget.Text.Trim())
+                        SelectedMaterialMap, (string)FarmingDifficulty.SelectedItem, FarmingTarget.Text.Trim())
+                    : operation == "修罗刷图"
+                    ? ScriptSyntax.Statement(operation, alias, "存档" + (((SaveChoice?)SaveSlots.SelectedItem)?.Number ?? 1), (string)ShuraDifficulty.SelectedItem)
                     : operation is "日常操作" or "启动存档"
                     ? ScriptSyntax.Statement(operation, alias, "存档" + (((SaveChoice?)SaveSlots.SelectedItem)?.Number ?? 1))
                     : ScriptSyntax.Statement(operation, alias);
@@ -565,7 +640,7 @@ public partial class ScriptManagerWindow : Window, IDisposable
                 }
                 else throw new InvalidDataException("请拖入JSON或含script.json的脚本目录。");
             }
-            _workspace.Refresh(); Status.Text = "方案或JSON脚本包已导入；方案可在左侧选择。";
+            _workspace.Refresh(); Status.Text = "导入成功，可在左侧选择方案。";
         }
         catch (Exception error) { Status.Text = error.Message; }
     }

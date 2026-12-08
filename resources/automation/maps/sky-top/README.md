@@ -1,8 +1,10 @@
 # 天空顶识别图标
 
-图标来自用户授权的游戏背包与战后现场，名称通过搜索、悬停说明和用户确认核对。只保存物品本体，不保存账号、角色名、背包数量或完整现场。catalog.json version=3既是素材索引，也是运行时的关卡/用途拾取规则；交付到scripts/resources/loot，与scripts/catalog的存档名称资料无关。
+图标来自用户授权的游戏背包与战后现场，名称通过搜索、悬停说明和用户确认核对。只保存物品本体，不保存账号、角色名、背包数量或完整现场。本目录catalog.json维护天空顶的用途、路线和专属材料，经根目录version=4索引加载；共用物品定义和图片放在../../shared。整套交付到scripts/resources/automation，与scripts/catalog的存档名称资料无关。
 
 普通物品沿用背包图案；衣服、枪械使用单独的掉落图案。战场模板用透明遮罩排除品质光芒和相邻材料，不能直接拿整块发光区域当物品。首次模板/SIFT对背包截图的尝试不稳定，目前由共享像素截图上的本体图案与晶面分类提供开发识别。
+
+`parts` 使用共享枪械和上衣图案，并补了叠放时仍可见的枪身、弹匣和上衣纹理。枪身保留了掉落动画的明暗样本。透明区域不参与匹配，框仍覆盖整件物品，和共享图案按同名、位置合并。沿顶路线沿用 `daily-materials` 的参数。
 
 ## 材料与宝箱
 
@@ -10,7 +12,7 @@
 |---|---|---|
 | cold-gem.png / cold-body-battle.png | 冷冻宝石 | 是；本体确认后，晶面只扩展同一堆范围 |
 | guard-gem.png / guard-body-battle*.png / guard-pile-battle.png | 守护宝石 | 是；战场本体遮罩覆盖单体、小雨及血石遮挡后的堆叠外观 |
-| hades-codex.png / hades-face-battle.png / hades-body-battle*.png | 冥王图鉴 | 是；战场本体保留帽沿、眼部和面部纹理 |
+| hades-codex.png / hades-*-battle*.png | 冥王图鉴 | 是；新增重叠模板只保留血石旁可见的帽沿、眼部和面部纹理 |
 | super-stone.png | 超能石 | 否 |
 | divine-stone.png | 神能石 | 否 |
 | conversion-stone.png | 转化石 | 否 |
@@ -52,6 +54,6 @@
 
 061142又遇到大簇守护宝石漏识别：旧本体样式不能覆盖被血石分隔的扇形堆叠，导致有宝石时清单仍为空。guard-pile-battle.png来自该现场露出的宝石本体，透明区域排除血石、旁边装置和外圈光晕。原阈值0.88及颜色预筛选不变，同一诊断程序仅换资源后原六帧全部识别，相关度约0.97～1.00。完整拾取仍待实机验收，不能把静态识别写成材料已捡完。
 
-详细流程见[天空顶材料](../../../docs/sky-top-materials.md)。
+详细流程见[天空顶材料](../../../../docs/sky-top-materials.md)。
 
-三种宝箱登记在globalPickup，地图专用材料在profiles/map＋purpose的pickup中；recognize决定本关需区分的图案，不汇总其他关卡全部物品。图片与规则可单独覆盖，下一次运行生效，已运行任务使用快照。当前共37张PNG，弹药箱另有战场本体遮罩ammo-box-battle.png，用于排除补给并帮助镜头配准。新增guard-overlap-battle.png与hades-overlap-battle.png覆盖另一簇被血石/枪械遮挡的本体；匿名两帧旧版无目标、新版两类均命中，阈值仍为0.88。此次局部路线和限额计数另需更新主程序及协议7组件；单独只换图案可用于061142以后的本体识别版本。
+三种宝箱登记在共享清单的pickup中，本关daily-materials通过includeSharedPickup=true明确启用；专属材料在本关profiles/purpose的pickup中，recognize决定本关需区分的图案。图片与规则可单独覆盖，下一次运行生效，已运行任务使用快照。本目录13张，共享目录25张。弹药箱另有战场本体遮罩ammo-box-battle.png，用于排除补给并帮助镜头配准。guard-overlap-battle.png与hades-overlap-battle.png覆盖被血石和枪械遮挡的外观，hades-layered-face-battle.png补充实图中的另一处图鉴，门槛0.90。局部路线和限额计数需要配套主程序及协议7组件；新分层资源需与支持version=4的主程序一起更新。

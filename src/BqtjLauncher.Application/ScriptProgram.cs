@@ -8,7 +8,7 @@ public sealed record ScriptStatement(int Line, string[] Words);
 /// <summary>中文CSV语句的词法与定向改名工具，编辑器、校验器和引用更新共用同一解释。</summary>
 public static class ScriptSyntax
 {
-    public static readonly string[] Operations = ["日常操作", "读取存档名称", "启动存档", "刷取每日材料", "退出存档", "关闭窗口", "调用", "并行开始", "并行结束", "方案设置"];
+    public static readonly string[] Operations = ["日常操作", "读取存档名称", "启动存档", "刷取每日材料", "修罗刷图", "退出存档", "关闭窗口", "调用", "并行开始", "并行结束", "方案设置"];
     public static string Quote(string value) => value.Contains(',') || value.Contains('"') || value != value.Trim()
         ? "\"" + value.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"" : value;
     public static string Statement(params string[] words) => string.Join(",", words.Select(Quote));
@@ -102,7 +102,7 @@ public static class ScriptSyntax
             if (statement is null) continue;
             var words = statement.Words;
             var isAccountOperation = words[0] is "日常操作" or "读取存档名称" or "启动存档" or "退出存档" or "关闭窗口"
-                || (words[0] == "刷取每日材料" && words.Length == 6);
+                || (words[0] == "刷取每日材料" && words.Length == 6) || (words[0] == "修罗刷图" && words.Length == 4);
             if (words.Length < 2 || (planReference ? words[0] != "调用" : !isAccountOperation) || words[1] != oldName) continue;
             words[1] = newName;
             lines[index] = Statement(words);
@@ -120,12 +120,19 @@ public sealed record ScriptCommand(int Index, int Line, string Path, string Oper
 {
     /// <summary>可选的游戏内官方脚本名；空值按“日常操作复制、日常操作”顺序选择。</summary>
     public string? OfficialScriptName { get; init; }
+    /// <summary>修罗任务只冻结难度，不携带材料目标、拾取路线或总统权益分支。</summary>
+    public ShuraFarmOptions? Shura { get; init; }
     /// <summary>短式操作继承前一启动语句的选档位置，首次回写不能误改地图或难度参数。</summary>
     public int SaveSelectionLine { get; init; } = Line;
     public string Label => $"{Path} · 第{Line}行 · {Operation}－{Account.Name}" + (SaveNumber == 0 ? "" : $"－存档{SaveNumber}") + (SaveName.Length == 0 ? "" : "－" + SaveName)
-        + (Farming is null ? "" : $"－{Farming.Map}－{Farming.Difficulty}－{(Farming.Runs is { } runs ? runs + "次" : "刷满")}");
+        + (Farming is null ? "" : $"－{Farming.Map}－{Farming.Difficulty}－{Farming.TargetLabel}")
+        + (Shura is null ? "" : "－" + Shura.Label + "－全部关卡");
 }
-public sealed record CompiledScript(string Name, ScriptBlock Root, IReadOnlyList<ScriptCommand> Commands, int ConcurrentAccounts);
+public sealed record CompiledScript(string Name, ScriptBlock Root, IReadOnlyList<ScriptCommand> Commands, int ConcurrentAccounts)
+{
+    /// <summary>快捷入口只接管此会话的当前存档；普通方案仍按原有账号及档号执行。</summary>
+    public WindowScriptTarget? WindowTarget { get; init; }
+}
 
 /// <summary>中文语句、账号/方案引用及并行占用的唯一编译入口；不会执行任何游戏操作。</summary>
 public sealed class ScriptProgramCompiler(IReadOnlyList<ScriptPlan> plans, IReadOnlyList<ScriptAccount> accounts,
@@ -209,18 +216,19 @@ public sealed class ScriptProgramCompiler(IReadOnlyList<ScriptPlan> plans, IRead
                 currentSave = null;
                 continue;
             }
-            if (operation == "刷取每日材料" && words.Length == 4)
+            if (operation == "刷取每日材料" && words.Length == 4 || operation == "修罗刷图" && words.Length == 2)
             {
                 if (parallel || currentSave is null)
-                    throw ScriptSyntax.Error(statement.Line, "短式刷材料语句前需在同一串行方案内启动存档；也可显式填写账号、存档。");
-                var options = ReadFarming(plan, statement, 1);
+                    throw ScriptSyntax.Error(statement.Line, "短式刷图语句前需在同一串行方案内启动存档；也可显式填写账号、存档。");
                 var farming = Add(statement.Line, path, operation, currentSave.Account, currentSave.SaveNumber, plan.Speed, planId: plan.Id,
-                    farming: options, selectionLine: currentSave.SaveSelectionLine);
+                    farming: operation == "刷取每日材料" ? ReadFarming(plan, statement, 1) : null,
+                    selectionLine: currentSave.SaveSelectionLine,
+                    shura: operation == "修罗刷图" ? ReadShura(plan, statement, 1) : null);
                 children.Add(farming);
                 continue;
             }
-            var withSave = operation is "日常操作" or "启动存档" or "刷取每日材料";
-            RequireCount(statement, operation == "刷取每日材料" ? 6 : operation == "日常操作" && words.Length == 4 ? 4 : withSave ? 3 : 2);
+            var withSave = operation is "日常操作" or "启动存档" or "刷取每日材料" or "修罗刷图";
+            RequireCount(statement, operation == "刷取每日材料" ? 6 : operation == "修罗刷图" || operation == "日常操作" && words.Length == 4 ? 4 : withSave ? 3 : 2);
             var accountName = ResolveConstant(plan, words[1], statement.Line);
             ScriptAccount? account;
             if (plan.AccountBindings.TryGetValue(accountName, out var accountId)) account = accounts.SingleOrDefault(candidate => candidate.Id == accountId);
@@ -245,7 +253,8 @@ public sealed class ScriptProgramCompiler(IReadOnlyList<ScriptPlan> plans, IRead
             }
             var command = Add(statement.Line, path, operation, account, number, plan.Speed, planId: plan.Id,
                 farming: operation == "刷取每日材料" ? ReadFarming(plan, statement, 3) : null,
-                officialScriptName: operation == "日常操作" && words.Length == 4 ? ResolveConstant(plan, words[3], statement.Line) : null);
+                officialScriptName: operation == "日常操作" && words.Length == 4 ? ResolveConstant(plan, words[3], statement.Line) : null,
+                shura: operation == "修罗刷图" ? ReadShura(plan, statement, 3) : null);
             children.Add(command);
             if (withSave && !parallel) currentSave = command;
             else if (currentSave?.Account.Id == account.Id) currentSave = null;
@@ -261,6 +270,12 @@ public sealed class ScriptProgramCompiler(IReadOnlyList<ScriptPlan> plans, IRead
             return DailyMaterialFarmOptions.Parse(ResolveConstant(plan, statement.Words[offset], statement.Line),
                 ResolveConstant(plan, statement.Words[offset + 1], statement.Line), ResolveConstant(plan, statement.Words[offset + 2], statement.Line));
         }
+        catch (InvalidDataException error) { throw ScriptSyntax.Error(statement.Line, error.Message); }
+    }
+
+    private ShuraFarmOptions ReadShura(ScriptPlan plan, ScriptStatement statement, int offset)
+    {
+        try { return ShuraFarmOptions.Parse(ResolveConstant(plan, statement.Words[offset], statement.Line)); }
         catch (InvalidDataException error) { throw ScriptSyntax.Error(statement.Line, error.Message); }
     }
 
@@ -284,11 +299,11 @@ public sealed class ScriptProgramCompiler(IReadOnlyList<ScriptPlan> plans, IRead
     }
 
     private ScriptCommand Add(int line, string path, string operation, ScriptAccount account, int number, decimal speed, ScriptDefinition? definition = null, Guid planId = default,
-        DailyMaterialFarmOptions? farming = null, int? selectionLine = null, string? officialScriptName = null)
+        DailyMaterialFarmOptions? farming = null, int? selectionLine = null, string? officialScriptName = null, ShuraFarmOptions? shura = null)
     {
         var command = new ScriptCommand(_commands.Count, line, path, operation, account, number, speed, definition,
             saveNames?.GetValueOrDefault(account.Id)?.FirstOrDefault(slot => slot.Number == number)?.Name ?? "", planId, farming)
-        { SaveSelectionLine = selectionLine ?? line, OfficialScriptName = officialScriptName };
+        { SaveSelectionLine = selectionLine ?? line, OfficialScriptName = officialScriptName, Shura = shura };
         _commands.Add(command); return command;
     }
 

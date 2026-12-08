@@ -58,6 +58,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     public ObservableCollection<ProfileItemViewModel> Profiles { get; } = [];
 
+    /// <summary>关闭面板前读取本面板的真实会话数量，不依赖账号列表的刷新时机。</summary>
+    public async Task<int> RunningGameCountAsync() => (await _launcher.GetActiveProfileIdsAsync()).Count;
+
     /// <summary>更新状态独立显示在同一底部提示框，避免覆盖游戏启动及环境错误。</summary>
     [RelayCommand]
     private async Task CheckForUpdatesAsync(CancellationToken cancellationToken)

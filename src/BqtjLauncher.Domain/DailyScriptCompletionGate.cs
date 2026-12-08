@@ -16,7 +16,7 @@ public enum DailyScriptCompletionState { AwaitingStart, Running, ConfirmingCompl
 /// <summary>带运行身份的判定结果；中间红叉只用于提示，不阻止官方脚本完成。</summary>
 public sealed record DailyScriptCompletionResult(Guid RunId, DailyScriptCompletionState State, bool HasFailedItems);
 
-/// <summary>防止旧完成画面、单帧绿勾或其他账号观测被当作本次完成；不执行关闭或切档。</summary>
+/// <summary>防止旧完成画面、单帧绿色状态标记或其他账号观测被当作本次完成；不执行关闭或切档。</summary>
 public sealed class DailyScriptCompletionGate
 {
     private readonly Guid _runId;

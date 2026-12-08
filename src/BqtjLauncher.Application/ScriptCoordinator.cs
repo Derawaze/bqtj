@@ -12,6 +12,7 @@ public sealed class ScriptCoordinator(LauncherModule launcher, IScriptExecutor e
     private CompiledScript? _snapshot;
     private readonly ConcurrentDictionary<int, bool> _completed = new();
     private readonly ConcurrentDictionary<Guid, Guid> _knownSessions = new();
+    private readonly ConcurrentDictionary<int, DailyMaterialFarmProgress> _materialProgress = new();
     private readonly ConcurrentDictionary<int, ScriptRunUpdate> _updates = new();
     public bool IsRunning => !_running.IsCompleted;
     public bool IsPaused => IsRunning && _control?.IsPaused == true;
@@ -50,7 +51,7 @@ public sealed class ScriptCoordinator(LauncherModule launcher, IScriptExecutor e
     {
         if (IsRunning) throw new InvalidOperationException("已有方案正在运行，请先停止本次运行。");
         ValidateCapabilities(program);
-        _snapshot = program; _completed.Clear(); _knownSessions.Clear(); _updates.Clear();
+        _snapshot = program; _completed.Clear(); _knownSessions.Clear(); _materialProgress.Clear(); _updates.Clear();
         RunningName = program.Name;
         return StartProgramAsync(program, token);
     }
@@ -60,9 +61,10 @@ public sealed class ScriptCoordinator(LauncherModule launcher, IScriptExecutor e
     {
         if (IsPaused)
         {
-            _control!.Resume();
+            // 先更新暂停提示再放行，避免快速完成的语句被旧提示覆盖回运行中。
             foreach (var update in Updates.Where(update => update.Stage.StartsWith("手动暂停 · ", StringComparison.Ordinal)))
-                _updates[update.TaskIndex] = update with { State = ScriptRunState.Running, Stage = "继续当前语句，重新观察游戏画面" };
+                _updates.TryUpdate(update.TaskIndex, update with { State = ScriptRunState.Running, Stage = "继续当前语句，重新观察游戏画面" }, update);
+            _control!.Resume();
             Changed?.Invoke(this, EventArgs.Empty);
             return Task.CompletedTask;
         }
@@ -75,8 +77,9 @@ public sealed class ScriptCoordinator(LauncherModule launcher, IScriptExecutor e
     {
         if (!CanPause) return;
         _control!.Pause();
+        // 已完成的语句可能与点击暂停同时到达，不能用旧快照盖掉最终状态。
         foreach (var update in Updates.Where(update => update.State == ScriptRunState.Running))
-            _updates[update.TaskIndex] = update with { State = ScriptRunState.Paused, Stage = "手动暂停 · " + update.Stage };
+            _updates.TryUpdate(update.TaskIndex, update with { State = ScriptRunState.Paused, Stage = "手动暂停 · " + update.Stage }, update);
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -92,7 +95,7 @@ public sealed class ScriptCoordinator(LauncherModule launcher, IScriptExecutor e
             try
             {
                 var runner = new ScriptProgramRunner(launcher, executor.ForRun(control), ReportCommand,
-                    (profile, slots) => SavesRead?.Invoke(profile, slots), control, _completed, _knownSessions);
+                    (profile, slots) => SavesRead?.Invoke(profile, slots), control, _completed, _knownSessions, _materialProgress);
                 await runner.RunAsync(program, stop.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -119,6 +122,8 @@ public sealed class ScriptCoordinator(LauncherModule launcher, IScriptExecutor e
     {
         if (program.Commands.Any(command => command.Farming is not null) && !executor.SupportsDailyMaterialFarming)
             throw new NotSupportedException(executor.DailyMaterialUnavailableReason);
+        if (program.Commands.Any(command => command.Shura is not null) && !executor.SupportsShuraFarming)
+            throw new NotSupportedException(executor.ShuraUnavailableReason);
     }
 
     private void ReportCommand(ScriptCommand command, ScriptRunState state, string stage)

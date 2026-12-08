@@ -16,10 +16,10 @@ internal static class AutomationSessionPipe
         decimal? PreviousSpeed = null, string? Error = null);
     internal static string Name(Guid sessionId) => "bqtj-automation-" + sessionId.ToString("N");
 
-    internal static async Task WriteAsync<T>(Stream stream, T value, CancellationToken cancellationToken)
+    internal static async Task WriteAsync<T>(Stream stream, T value, CancellationToken cancellationToken, int maximumLength = 4096)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(value);
-        if (payload.Length > 4096) throw new InvalidDataException("自动化消息过长。");
+        if (payload.Length > maximumLength) throw new InvalidDataException("自动化消息过长。");
         var header = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
         await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
@@ -27,12 +27,12 @@ internal static class AutomationSessionPipe
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    internal static async Task<T> ReadAsync<T>(Stream stream, CancellationToken cancellationToken)
+    internal static async Task<T> ReadAsync<T>(Stream stream, CancellationToken cancellationToken, int maximumLength = 4096)
     {
         var header = new byte[4];
         await stream.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (length is <= 0 or > 4096) throw new InvalidDataException("自动化消息长度无效。");
+        if (length <= 0 || length > maximumLength) throw new InvalidDataException("自动化消息长度无效。");
         var payload = new byte[length];
         await stream.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Deserialize<T>(payload) ?? throw new InvalidDataException("自动化消息为空。");
@@ -59,7 +59,7 @@ internal static class AutomationSessionPipe
     internal static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+    internal static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
 }
 
 /// <summary>自动化容器的请求服务；关闭时取消等待并断开连接，不同步等待WPF调度器。</summary>

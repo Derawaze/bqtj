@@ -43,7 +43,9 @@ $allowedFiles = @(
 )
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
-$allowedFiles += @(Get-ChildItem -LiteralPath (Join-Path $repositoryRoot 'resources/automation/sky-top') -File | ForEach-Object { 'scripts/resources/loot/' + $_.Name })
+# 与完整包共用资源层级，覆盖更新不会把各关卡图片重新摊平。
+$resourceRoot = Join-Path $repositoryRoot 'resources/automation'
+$allowedFiles += @(Get-ChildItem -LiteralPath $resourceRoot -File -Recurse | ForEach-Object { 'scripts/resources/automation/' + [IO.Path]::GetRelativePath($resourceRoot, $_.FullName).Replace([char]92, [char]47) })
 
 $archive = [System.IO.Compression.ZipFile]::OpenRead($resolvedArchivePath)
 try {

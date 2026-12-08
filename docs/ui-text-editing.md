@@ -48,15 +48,15 @@
 
 在仓库根目录PowerShell执行：
 
-    ./tools/Start-DevLauncher.ps1 -BuildOnly -CompilerPath D:/msys64/mingw32/bin/gcc.exe
+    ./tools/Start-DevLauncher.ps1 -BuildOnly -CompilerPath '<32位gcc路径>'
 
 结果在artifacts/dev/slot-a或slot-b。构建命令不打开窗口；执行下面命令可打开刚构建的预览：
 
-    ./tools/Start-DevLauncher.ps1 -NoBuild -CompilerPath D:/msys64/mingw32/bin/gcc.exe
+    ./tools/Start-DevLauncher.ps1 -NoBuild
 
 需要保存源码后自动构建预览时：
 
-    ./tools/Watch-DevLauncher.ps1 -AutoRestart -CompilerPath D:/msys64/mingw32/bin/gcc.exe
+    ./tools/Watch-DevLauncher.ps1 -AutoRestart -CompilerPath '<32位gcc路径>'
 
 自动预览会重启由监视器启动的开发面板，先结束该预览里的游戏。现有手动启动的其他包不自动重启。
 

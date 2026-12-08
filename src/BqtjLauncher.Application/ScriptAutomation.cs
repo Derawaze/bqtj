@@ -5,7 +5,13 @@ namespace BqtjLauncher.Application;
 /// <summary>视觉和执行层共用的游戏坐标，避免应用层引用Windows绘图类型。</summary>
 public readonly record struct ScriptRect(int X, int Y, int Width, int Height);
 public sealed record ScriptText(string Text, ScriptRect Bounds, double Confidence);
-public sealed record ScriptVisionFrame(long SnapshotId, long CapturedAt, IReadOnlyList<ScriptText> Text);
+/// <summary>本次视觉请求在原生端执行的阶段耗时；复用截图或尚未进入某阶段时，该字段为空。</summary>
+public sealed record ScriptVisionTiming(long? CaptureMs, long? RecognitionMs);
+
+public sealed record ScriptVisionFrame(long SnapshotId, long CapturedAt, IReadOnlyList<ScriptText> Text)
+{
+    public ScriptVisionTiming? Timing { get; init; }
+}
 public sealed record ScriptPixels(int Width, int Height, byte[] Bgr);
 /// <summary>不识字的同帧观察，保留截图编号和时间，供战后走位校验输入新鲜度。</summary>
 public sealed record ScriptSceneFrame(ScriptVisionFrame Frame, ScriptPixels Pixels);
@@ -25,6 +31,10 @@ public interface IScriptVision
     bool SupportsBattleAiRise => false;
     /// <summary>协议7单独隔离蓝色/绿色计数，和材料名称使用同一截图。</summary>
     bool SupportsQuotaCounter => false;
+    /// <summary>协议8配套宿主提供本窗口内的短期鼠标坐标，支持真实鼠标在窗口外的限额预检。</summary>
+    bool SupportsBackgroundHover => false;
+    /// <summary>协议9将文字定向输入本窗口内已点击的编辑框，不使用系统剪贴板或前台键盘。</summary>
+    bool SupportsTextInput => false;
     Task BeginAsync(CancellationToken token);
     Task EndAsync();
     Task<ScriptVisionFrame> ReadAsync(AutomationWindowTarget target, ScriptRect region, CancellationToken token,
@@ -39,9 +49,21 @@ public interface IScriptVision
     }
     Task<ScriptRect?> FindImageAsync(AutomationWindowTarget target, ScriptRect region, byte[] image, CancellationToken token);
     Task ClickAsync(AutomationWindowTarget target, int x, int y, CancellationToken token);
+    /// <summary>对不能重复的点击，在开始发送时记录检查点；排队取消不标记为已发送。</summary>
+    Task ClickAsync(AutomationWindowTarget target, int x, int y, Action sending, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        sending();
+        return ClickAsync(target, x, y, token);
+    }
+    Task TypeTextAsync(AutomationWindowTarget target, string text, CancellationToken token)
+        => throw new NotSupportedException("创建官方辅助脚本需要协议9视觉组件。");
     Task ReleaseTargetAsync(AutomationWindowTarget target);
     Task MovePointerAsync(AutomationWindowTarget target, int x, int y, CancellationToken token)
         => throw new NotSupportedException("视觉组件未提供后台悬停。");
+    Task HoverInBackgroundAsync(AutomationWindowTarget target, int x, int y, CancellationToken token)
+        => throw new NotSupportedException("视觉组件未提供后台材料限额读取。");
+    Task ClearBackgroundHoverAsync(AutomationWindowTarget target, CancellationToken token) => Task.CompletedTask;
     Task HoldKeyAsync(AutomationWindowTarget target, char key, int milliseconds, CancellationToken token)
         => throw new NotSupportedException("视觉组件未提供后台移动。");
     /// <summary>两个方向同时按下并统一释放，用于斜线移动。</summary>
@@ -65,6 +87,8 @@ public interface IScriptExecutor
     IScriptExecutor ForRun(ScriptRunControl control) => this;
     /// <summary>只有真实地图、战斗结束、掉落拾取和限额适配全部可用时才开放执行。</summary>
     bool SupportsDailyMaterialFarming => false;
+    bool SupportsShuraFarming => false;
+    string ShuraUnavailableReason => "修罗刷图需要64位Windows、协议5或更新的视觉组件及配套关卡资源。";
     string DailyMaterialUnavailableReason => "天空顶刷材料尚待实机图像校准，当前不能自动执行；方案可以先保存。";
     Task BeginAsync(CancellationToken token);
     Task EndAsync();
@@ -81,9 +105,15 @@ public interface IScriptExecutor
         => DismissSystemAsync(session, stage, token);
     /// <summary>接管时只观察是否进入存档；指定档切换由持有互斥会话的调度器安排。</summary>
     Task<bool> IsInSaveAsync(AutomationGameSession session, CancellationToken token) => Task.FromResult(false);
+    Task<bool> IsInSaveAsync(AutomationGameSession session, Action<string, ScriptRunState> stage, CancellationToken token)
+        => IsInSaveAsync(session, token);
     Task FarmDailyMaterialsAsync(AutomationGameSession session, DailyMaterialFarmOptions options,
         Action<string, ScriptRunState> stage, CancellationToken token)
         => throw new NotSupportedException("天空顶刷材料尚待实机图像校准，当前不能自动执行。");
+    /// <summary>修罗逐关战斗共用根运行的账号会话；任务完成后返回城镇供下一语句使用。</summary>
+    Task FarmShuraAsync(AutomationGameSession session, ShuraFarmOptions options,
+        Action<string, ScriptRunState> stage, CancellationToken token)
+        => throw new NotSupportedException(ShuraUnavailableReason);
 }
 
 /// <summary>目标不可见、最小化或尺寸变化时只暂停观察，不改用系统鼠标或重放已发出的点击。</summary>

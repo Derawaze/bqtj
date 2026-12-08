@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using BqtjLauncher.Application;
 using BqtjLauncher.Infrastructure;
+using BqtjLauncher.Runtime.Flash;
 
 namespace BqtjLauncher.Desktop;
 
@@ -13,6 +14,7 @@ public sealed class ScriptWorkspace : IAsyncDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly List<Task> _scans = [];
     public ScriptCoordinator Coordinator { get; }
+    public WindowScriptEndpoint? WindowScripts { get; }
     private bool _preparing;
     private CancellationTokenSource? _preparationStop;
     public string PreparationStage { get; private set; } = "";
@@ -27,9 +29,9 @@ public sealed class ScriptWorkspace : IAsyncDisposable
     public event Action<Guid, IReadOnlyList<SaveSlot>>? SavesRead;
     public Dictionary<Guid, IReadOnlyList<SaveSlot>> SaveNames { get; } = [];
 
-    public ScriptWorkspace(ScriptFileStore files, IScriptAccounts accounts, ScriptCoordinator coordinator)
+    public ScriptWorkspace(ScriptFileStore files, IScriptAccounts accounts, ScriptCoordinator coordinator, WindowScriptEndpoint? windowScripts = null)
     {
-        _files = files; _accounts = accounts; Coordinator = coordinator;
+        _files = files; _accounts = accounts; Coordinator = coordinator; WindowScripts = windowScripts;
         _files.Changed += FilesChanged;
         Coordinator.Changed += CoordinatorChanged;
         Coordinator.SavesRead += CoordinatorSavesRead;

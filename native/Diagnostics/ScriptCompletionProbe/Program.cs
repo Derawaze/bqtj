@@ -18,7 +18,7 @@ internal static class Program
         }).ToArray();
         var evidence = GreenScriptVision.FindCompletedHeader(frame, lines, out var diagnostic);
         Console.WriteLine(diagnostic);
-        Console.WriteLine(evidence is null ? "FAIL: 未识别整体完成绿勾" : $"PASS: N/N标题左侧绿色勾 {evidence.Checkmark}");
+        Console.WriteLine(evidence is null ? "FAIL: 未识别整体完成绿色标记" : $"PASS: N/N标题左侧绿色标记 {evidence.GreenMarker}");
         return evidence is null ? 1 : 0;
     }
 }

@@ -9,6 +9,11 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- 复用离线工具的同一份检查器，嵌入程序；发行目录无需额外携带开发脚本。 -->
+    <EmbeddedResource Include="..\..\tools\Test-PublicLoginNetwork.ps1" LogicalName="BqtjLauncher.Infrastructure.Diagnostics.Test-PublicLoginNetwork.ps1" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>

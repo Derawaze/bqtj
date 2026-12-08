@@ -1,0 +1,273 @@
+{
+  "map": "天空顶",
+  "profiles": [
+    {
+      "purpose": "daily-materials",
+      "sweep": {
+        "maxRiseMilliseconds": 1200,
+        "maxRightMilliseconds": 3500,
+        "rowSpacing": 38,
+        "pulseMilliseconds": 180,
+        "miniMap": {
+          "x": 831,
+          "y": 21,
+          "width": 74,
+          "height": 44
+        }
+      },
+      "search": {
+        "timeoutSeconds": 30,
+        "miniMap": {
+          "x": 810,
+          "y": 25,
+          "width": 116,
+          "height": 41
+        },
+        "legs": [
+          {
+            "keys": "WD",
+            "pulses": 6,
+            "milliseconds": 120,
+            "label": "右上刷怪点"
+          },
+          {
+            "keys": "SD",
+            "pulses": 6,
+            "milliseconds": 120,
+            "label": "从上方接近右侧刷怪点"
+          },
+          {
+            "keys": "D",
+            "pulses": 4,
+            "milliseconds": 120,
+            "label": "右侧刷怪点"
+          }
+        ]
+      },
+      "pickup": [
+        "cold-gem",
+        "guard-gem",
+        "hades-codex",
+        "blood-stone"
+      ],
+      "recognize": [
+        "cold-gem",
+        "guard-gem",
+        "hades-codex",
+        "super-stone",
+        "divine-stone",
+        "conversion-stone",
+        "blood-stone",
+        "life-catalyst",
+        "ancient-chest",
+        "legendary-chest",
+        "rare-chest",
+        "offhand-moon-spike",
+        "offhand-butcher",
+        "offhand-wolong-club",
+        "device-earthquake",
+        "device-endless-cannon",
+        "device-lightning-tower",
+        "device-global-electric",
+        "device-energy-shell",
+        "armor",
+        "weapon",
+        "voucher",
+        "ammo-box",
+        "health-potion"
+      ],
+      "includeSharedPickup": true
+    },
+    {
+      "purpose": "parts",
+      "pickup": ["weapon", "armor", "weapon-over-armor", "armor-striped", "weapon-over-pile", "armor-over-pile", "armor-lit"],
+      "recognize": [],
+      "extraScales": [1.4, 1.5, 1.6],
+      "includeSharedPickup": false
+    }
+  ],
+  "items": [
+    {
+      "id": "weapon-over-pile",
+      "name": "武器（枪械）",
+      "kind": "Weapon",
+      "patterns": [
+        { "image": "weapon-over-pile-battle.png", "scales": [0.95, 1.0, 1.05], "threshold": 0.87, "masked": true },
+        { "image": "weapon-over-pile-light-battle.png", "scales": [1.0], "threshold": 0.88, "masked": true }
+      ]
+    },
+    {
+      "id": "armor-over-pile",
+      "name": "装备（上衣）",
+      "kind": "Equipment",
+      "patterns": [
+        { "image": "armor-over-pile-battle.png", "scales": [0.95, 1.0, 1.05], "threshold": 0.87, "masked": true }
+      ]
+    },
+    {
+      "id": "armor-lit",
+      "name": "装备（上衣）",
+      "kind": "Equipment",
+      "patterns": [
+        { "image": "armor-lit-battle.png", "scales": [0.95, 1.0, 1.05], "threshold": 0.86, "masked": true }
+      ]
+    },
+    {
+      "id": "weapon-over-armor",
+      "name": "武器（枪械）",
+      "kind": "Weapon",
+      "image": "weapon-over-armor-battle.png",
+      "patterns": [
+        { "image": "weapon-over-armor-battle.png", "scales": [0.95, 1.0, 1.05], "threshold": 0.84, "masked": true }
+      ]
+    },
+    {
+      "id": "armor-striped",
+      "name": "装备（上衣）",
+      "kind": "Equipment",
+      "image": "armor-striped-battle.png",
+      "patterns": [
+        { "image": "armor-striped-battle.png", "scales": [1.0], "threshold": 0.86, "masked": true }
+      ]
+    },
+    {
+      "id": "cold-gem",
+      "name": "冷冻宝石",
+      "kind": "ColdGem",
+      "image": "cold-gem.png",
+      "patterns": [
+        {
+          "image": "cold-gem.png",
+          "scales": [
+            0.65,
+            0.75,
+            0.85,
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": false
+        },
+        {
+          "image": "cold-body-battle.png",
+          "scales": [
+            0.85,
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        }
+      ],
+      "detector": "cold-crystal"
+    },
+    {
+      "id": "guard-gem",
+      "name": "守护宝石",
+      "kind": "GuardGem",
+      "image": "guard-gem.png",
+      "patterns": [
+        {
+          "image": "guard-gem.png",
+          "scales": [
+            0.65,
+            0.75,
+            0.85,
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": false
+        },
+        {
+          "image": "guard-body-battle.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "guard-body-battle-soft.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "guard-pile-battle.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "guard-overlap-battle.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        }
+      ]
+    },
+    {
+      "id": "hades-codex",
+      "name": "冥王图鉴",
+      "kind": "HadesCodex",
+      "image": "hades-codex.png",
+      "patterns": [
+        {
+          "image": "hades-codex.png",
+          "scales": [
+            0.65,
+            0.75,
+            0.85,
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": false
+        },
+        {
+          "image": "hades-face-battle.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "hades-body-battle.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "hades-body-battle-soft.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "hades-overlap-battle.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "hades-layered-face-battle.png",
+          "scales": [
+            1.0
+          ],
+          "threshold": 0.90,
+          "masked": true
+        }
+      ]
+    }
+  ]
+}

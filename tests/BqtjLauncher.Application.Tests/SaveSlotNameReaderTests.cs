@@ -26,6 +26,14 @@ public sealed class SaveSlotNameReaderTests
     public void EmptyTextRemainsExplicitlyUnknown() => Assert.Equal("未识别名称", SaveSlotNameReader.Parse([]));
 
     [Theory]
+    [InlineData("", false)]
+    [InlineData("未创建", false)]
+    [InlineData("测试角色 1v.99", true)]
+    [InlineData("1v.99", true)]
+    public void CharacterLevelConfirmsAnExistingSaveEvenWhenTheNameIsUnreadable(string text, bool expected)
+        => Assert.Equal(expected, SaveSlotNameReader.HasCharacter([new(text, new(0, 0, 110, 12), .99)]));
+
+    [Theory]
     [InlineData(.95, .96, "白底名字")]
     [InlineData(.76, .93, "黑底名字")]
     [InlineData(.96, .93, "白底名字")]

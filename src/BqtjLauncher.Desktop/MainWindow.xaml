@@ -22,7 +22,7 @@
       <StackPanel Grid.Column="2" VerticalAlignment="Center" Orientation="Horizontal">
         <Button Content="打开日志目录" Click="OpenLogs_Click" />
         <Button x:Name="ExportDiagnosticsButton" Content="导出诊断包" Click="ExportDiagnostics_Click" />
-        <Button Content="检查更新" AutomationProperties.Name="检查启动器更新" Command="{Binding CheckForUpdatesCommand}" />
+        <Button Content="检查启动器更新" AutomationProperties.Name="检查启动器更新" Command="{Binding CheckForUpdatesCommand}" />
       </StackPanel>
     </Grid>
     <!-- 主工作区保持“选择账号 → 执行操作”的稳定阅读顺序。 -->
@@ -114,10 +114,11 @@
               <TextBlock FontSize="20" FontWeight="SemiBold" Text="{Binding SelectedProfile.DisplayName, TargetNullValue=选择一个账号}" />
               <TextBlock Margin="0,6,0,0" FontSize="12" Foreground="{StaticResource MutedTextBrush}" Text="{Binding SelectedProfile.PresidentDisplay}" />
             </StackPanel>
-            <StackPanel Grid.Row="1" Margin="-4,22,-4,0" Orientation="Horizontal">
+            <WrapPanel Grid.Row="1" Margin="-4,22,-4,0">
               <Button MinWidth="138" Height="44" AutomationProperties.Name="启动游戏" Command="{Binding LaunchProfileCommand}" Content="启动游戏" FontSize="14" FontWeight="SemiBold" Style="{StaticResource PrimaryButtonStyle}" />
               <Button MinWidth="118" Height="44" AutomationProperties.Name="重启游戏" Command="{Binding RestartProfileCommand}" Content="重启游戏" ToolTip="游戏无响应时，关闭并重新启动所选账号的游戏窗口" />
-            </StackPanel>
+              <Button x:Name="WindowScriptButton" MinWidth="110" Height="44" FontSize="14" Content="窗口脚本" Click="WindowScript_Click" ToolTip="在已打开的游戏窗口当前存档运行" />
+            </WrapPanel>
             <Border Grid.Row="2" Margin="0,26,0,0" Padding="16" VerticalAlignment="Top" Background="#141B27" BorderBrush="{StaticResource PanelBorder}" BorderThickness="1" CornerRadius="8">
               <StackPanel>
                 <Grid Margin="0,0,0,12">

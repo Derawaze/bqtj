@@ -120,9 +120,13 @@ public partial class App : System.Windows.Application
                 System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(App).Assembly)?.InformationalVersion ?? "unknown"));
             services.AddSingleton<IScriptExecutor>(provider => new OfficialScriptExecutor(provider.GetRequiredService<IScriptVision>(),
                 trace: provider.GetRequiredService<ScriptRunLog>().Write));
+            services.AddSingleton<WindowScriptManager>();
+            services.AddSingleton<WindowScriptEndpoint>();
+            services.AddSingleton<WindowScriptServer>();
             services.AddSingleton(provider => new ScriptWorkspace(provider.GetRequiredService<ScriptFileStore>(),
                 provider.GetRequiredService<IScriptAccounts>(),
-                new ScriptCoordinator(provider.GetRequiredService<LauncherModule>(), provider.GetRequiredService<IScriptExecutor>())));
+                new ScriptCoordinator(provider.GetRequiredService<LauncherModule>(), provider.GetRequiredService<IScriptExecutor>()),
+                provider.GetRequiredService<WindowScriptEndpoint>()));
             services.AddSingleton<ILauncherUpdateSource, GitHubLauncherUpdateSource>();
             services.AddSingleton<MainWindowViewModel>();
             services.AddSingleton<MainWindow>();
@@ -130,6 +134,7 @@ public partial class App : System.Windows.Application
 
             var launcher = _services.GetRequiredService<LauncherModule>();
             await launcher.InitializeAsync();
+            _ = _services.GetRequiredService<WindowScriptServer>();
 
             var window = _services.GetRequiredService<MainWindow>();
             MainWindow = window;

@@ -9,6 +9,107 @@ public sealed class DailyMaterialFarmingTests
     private static readonly int[] QuotaChecks = [10, 11, 12];
 
     [Theory]
+    [InlineData("天空顶")]
+    [InlineData("苍木道")]
+    public void ShenNanReplacesTheOldNameInBothMenusAndStillParsesSavedScripts(string map)
+    {
+        var choices = DailyMaterialFarmOptions.DifficultiesFor(map);
+        Assert.Equal("神难", choices[4]);
+        Assert.DoesNotContain("冲刺", choices);
+        var old = DailyMaterialFarmOptions.Parse(map, "冲刺", "刷满");
+        Assert.Equal(DailyMaterialFarmOptions.Parse(map, "神难", "刷满"), old);
+        Assert.Equal("神难", old.Difficulty);
+    }
+
+    [Fact]
+    public async Task SkyTopPartsKeepsReplayingPastTheDailyQuotaAndRetainsProgressOnStop()
+    {
+        using var stop = new CancellationTokenSource();
+        var progress = new DailyMaterialFarmProgress();
+        var options = DailyMaterialFarmOptions.Parse("天空顶", "地狱四", "-1") with { Progress = progress };
+        var battle = new Battle();
+        battle.OnCollected = () => { if (battle.Collected == 12) stop.Cancel(); };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new DailyMaterialFarming(battle)
+            .RunAsync(options, _ => { }, stop.Token));
+
+        Assert.True(options.FarmsParts);
+        Assert.Equal("-1", options.TargetArgument);
+        Assert.Equal(12, progress.Completed);
+        Assert.Equal(DailyMaterialFarmPhase.Replay, progress.Phase);
+        Assert.Equal(11, battle.Replays);
+        Assert.Equal(0, battle.Exits);
+        Assert.Null(progress.NextQuotaCheck);
+        Assert.Empty(battle.CheckedAfter);
+        Assert.Throws<InvalidDataException>(() => DailyMaterialFarmOptions.Parse("苍木道", "地狱三", "-1"));
+    }
+
+    [Fact]
+    public async Task InterruptedCangMuEntryStillChecksAfterTheFirstPickup()
+    {
+        using var stop = new CancellationTokenSource();
+        var progress = new DailyMaterialFarmProgress { NextQuotaCheck = 4 };
+        var options = new DailyMaterialFarmOptions("苍木道", "炼狱", null) { Progress = progress };
+        var first = new Battle { OnEnter = stop.Cancel };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new DailyMaterialFarming(first).RunAsync(options, _ => { }, stop.Token));
+        Assert.Equal(DailyMaterialFarmPhase.Battle, progress.Phase);
+        Assert.Equal(0, progress.Completed);
+        var resumed = new Battle(); resumed.Results.Enqueue(DailyMaterialRoundResult.QuotaFull);
+        Assert.Equal(1, await new DailyMaterialFarming(resumed).RunAsync(options, _ => { }, default));
+        Assert.Equal([1], resumed.CheckedAfter);
+    }
+
+    [Fact]
+    public async Task StopAfterThreeCompletedRoundsContinuesOnlyTheRemainingTwo()
+    {
+        var progress = new DailyMaterialFarmProgress();
+        var options = new DailyMaterialFarmOptions("天空顶", "地狱四", 5) { Progress = progress };
+        using var stop = new CancellationTokenSource();
+        var first = new Battle(); first.OnCollected = () => { if (first.Collected == 3) stop.Cancel(); };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new DailyMaterialFarming(first).RunAsync(options, _ => { }, stop.Token));
+        Assert.Equal(3, progress.Completed);
+        var remaining = new Battle();
+        Assert.Equal(5, await new DailyMaterialFarming(remaining).RunAsync(options, _ => { }, default));
+        Assert.Equal(2, remaining.Collected); Assert.Equal(1, remaining.Resumes);
+        Assert.DoesNotContain(remaining.Actions, action => action.StartsWith("enter:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FailedPickupResumesCurrentRoundWithoutCountingItTwice()
+    {
+        var options = new DailyMaterialFarmOptions("天空顶", "地狱四", 2) { Progress = new() };
+        var battle = new Battle(); battle.OnCollected = () => battle.FailPickup = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new DailyMaterialFarming(battle).RunAsync(options, _ => { }, default));
+        Assert.Equal(1, options.Progress.Completed);
+        battle.FailPickup = false; battle.OnCollected = null;
+        Assert.Equal(2, await new DailyMaterialFarming(battle).RunAsync(options, _ => { }, default));
+        Assert.Equal(2, battle.Collected); Assert.Equal(1, battle.Resumes);
+        Assert.Single(battle.Actions, action => action.StartsWith("enter:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ExitFailureRetriesOnlyCleanupAfterTargetWasMet()
+    {
+        var options = new DailyMaterialFarmOptions("天空顶", "地狱四", 1) { Progress = new() };
+        var battle = new Battle { FailExitOnce = true };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new DailyMaterialFarming(battle).RunAsync(options, _ => { }, default));
+        Assert.Equal(DailyMaterialFarmPhase.Exit, options.Progress.Phase);
+        Assert.Equal(1, await new DailyMaterialFarming(battle).RunAsync(options, _ => { }, default));
+        Assert.Equal(1, battle.Collected); Assert.Equal(2, battle.Exits); Assert.Equal(0, battle.Resumes);
+    }
+
+    [Fact]
+    public async Task StopAtRoundNineDoesNotDelayQuotaCheckToAnotherTenRounds()
+    {
+        var options = new DailyMaterialFarmOptions("天空顶", "地狱四", null) { Progress = new() };
+        using var stop = new CancellationTokenSource();
+        var first = new Battle(); first.OnCollected = () => { if (first.Collected == 9) stop.Cancel(); };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new DailyMaterialFarming(first).RunAsync(options, _ => { }, stop.Token));
+        var last = new Battle(); last.Results.Enqueue(DailyMaterialRoundResult.QuotaFull);
+        Assert.Equal(10, await new DailyMaterialFarming(last).RunAsync(options, _ => { }, default));
+        Assert.Equal([1], last.CheckedAfter); Assert.Equal(1, last.Collected);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ThreeEmptyScreensCannotReplaceConfirmedQuotas(bool president)
@@ -76,6 +177,19 @@ public sealed class DailyMaterialFarmingTests
     }
 
     [Fact]
+    public async Task TimedOutBattlesReenterTheSameMapAndDifficultyWithoutAdvancingCompletedRuns()
+    {
+        var battle = new Battle { TimeoutsRemaining = 2 };
+        var stages = new List<string>();
+        var completed = await new DailyMaterialFarming(battle).RunAsync(new("天空顶", "地狱三", 1), stages.Add, default);
+        Assert.Equal(1, completed); Assert.Equal(1, battle.Collected); Assert.Equal(0, battle.Replays);
+        Assert.Equal(3, battle.Exits);
+        Assert.Equal(3, battle.Actions.Count(action => action == "enter:天空顶:地狱三"));
+        Assert.Equal(2, stages.Count(stage => stage.Contains("超过30分钟", StringComparison.Ordinal)));
+        Assert.Empty(battle.CheckedAfter);
+    }
+
+    [Fact]
     public async Task StopAfterBattleNeverReplaysOrExitsTheRetainedGame()
     {
         using var stop = new CancellationTokenSource();
@@ -109,14 +223,21 @@ public sealed class DailyMaterialFarmingTests
         public Queue<DailyMaterialQuota> Quotas { get; } = new();
         public Queue<DailyMaterialRoundResult> Results { get; } = new();
         public int Collected, Replays, Exits;
+        public int TimeoutsRemaining;
         public bool FailPickup;
         public bool InitialMaterials;
         public Action? OnCollected;
+        public Action? OnEnter;
+        public int Resumes;
+        public bool FailExitOnce;
+        public Task ResumeAsync(string map, string difficulty, bool previousRoundCompleted, CancellationToken token)
+        { Resumes++; return previousRoundCompleted ? ReplayAsync(token) : Task.CompletedTask; }
         public Task EnterAsync(string map, string difficulty, CancellationToken token)
-        { Actions.Add("enter:" + map + ":" + difficulty); return Task.CompletedTask; }
+        { Actions.Add("enter:" + map + ":" + difficulty); OnEnter?.Invoke(); token.ThrowIfCancellationRequested(); return Task.CompletedTask; }
         public Task<DailyMaterialRoundResult> FightAndCollectAsync(bool checkQuotaWhenEmpty, CancellationToken token)
         {
             if (FailPickup) throw new InvalidOperationException("虚构：未确认拾取");
+            if (TimeoutsRemaining-- > 0) return Task.FromResult(DailyMaterialRoundResult.TimedOut);
             Collected++; Actions.Add("collect"); OnCollected?.Invoke();
             if (!checkQuotaWhenEmpty || InitialMaterials) return Task.FromResult(DailyMaterialRoundResult.Collected);
             CheckedAfter.Add(Collected);
@@ -124,6 +245,7 @@ public sealed class DailyMaterialFarmingTests
                 ? DailyMaterialRoundResult.QuotaFull : DailyMaterialRoundResult.Collected);
         }
         public Task ReplayAsync(CancellationToken token) { Replays++; Actions.Add("replay"); return Task.CompletedTask; }
-        public Task ExitAsync(CancellationToken token) { Exits++; Actions.Add("exit"); return Task.CompletedTask; }
+        public Task ExitAsync(CancellationToken token)
+        { Exits++; if (FailExitOnce) { FailExitOnce = false; throw new InvalidOperationException("虚构：退出未确认"); } Actions.Add("exit"); return Task.CompletedTask; }
     }
 }

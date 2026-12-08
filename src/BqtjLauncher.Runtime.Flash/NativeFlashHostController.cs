@@ -45,6 +45,10 @@ internal sealed class NativeFlashHostController : IDisposable
     /// </summary>
     internal Action<string>? LineObserver { get; set; }
 
+    /// <summary>固定结构的登录状态，独立于普通宿主回执。</summary>
+    internal Action<string>? LoginDiagnosticObserver { get; set; }
+    private LoginDiagnosticTracker _loginDiagnostics = new();
+
     /// <summary>只通过已绑定子进程的控制管道传递限长凭据，编码避免换行注入协议。</summary>
     public void ConfigureCredential(BqtjLauncher.Application.AccountCredential? credential)
     {
@@ -104,8 +108,10 @@ internal sealed class NativeFlashHostController : IDisposable
         }
 
         // ready 之前仍用分阶段启动等待；就绪后将 stdout 交给唯一的命令通道读取者。
-        _commands = new NativeHostCommandChannel(_process!.StandardInput, _process.StandardOutput,
-            line => LineObserver?.Invoke(line));
+        var process = _process!;
+        var tracker = _loginDiagnostics;
+        _commands = new NativeHostCommandChannel(process.StandardInput, process.StandardOutput,
+            line => ObserveHostLine(line, tracker, process.Id));
 
         // AppContainer 兼容性探针暂时禁用 Core Audio；正式隔离链必须由普通面板 broker 接管音频。
         if (_audioControlEnabled)
@@ -145,6 +151,7 @@ internal sealed class NativeFlashHostController : IDisposable
     private bool TryWaitForReady(HostStartupDetail detail)
     {
         var process = _process!;
+        _loginDiagnostics = new LoginDiagnosticTracker();
         while (true)
         {
             var lineTask = process.StandardOutput.ReadLineAsync();
@@ -165,6 +172,11 @@ internal sealed class NativeFlashHostController : IDisposable
                 CollectHostStderr(detail);
                 return false;
             }
+            if (line.StartsWith("login-state ", StringComparison.Ordinal))
+            {
+                ObserveHostLine(line, _loginDiagnostics, process.Id);
+                continue;
+            }
 
             if (ClassifyHostLine(line) == HostLineKind.Ready)
             {
@@ -183,6 +195,18 @@ internal sealed class NativeFlashHostController : IDisposable
                     break;
             }
         }
+    }
+
+    /// <summary>登录行经过严格解析后单独记录；未知登录输出不流入普通原始日志。</summary>
+    private void ObserveHostLine(string line, LoginDiagnosticTracker tracker, int processId)
+    {
+        if (_disposed || _process?.Id != processId) return;
+        if (line.StartsWith("login-state", StringComparison.Ordinal))
+        {
+            if (tracker.Observe(line, processId) is { } message) LoginDiagnosticObserver?.Invoke(message);
+            return;
+        }
+        LineObserver?.Invoke(line);
     }
 
     /// <summary>启动期的宿主输出分类：就绪回执、阶段上报或普通输出。</summary>
@@ -311,15 +335,16 @@ internal sealed class NativeFlashHostController : IDisposable
         _hostHeight = height;
     }
 
-    /// <summary>刷新游戏页，并等待原生浏览器确认 Refresh 已实际执行。</summary>
-    public async Task ReloadAsync(CancellationToken cancellationToken = default)
+    /// <summary>按所选渲染模式重建游戏页，并等待原生宿主确认刷新已执行。</summary>
+    public async Task ReloadAsync(bool directMode, CancellationToken cancellationToken)
     {
         await _responseGate.WaitAsync(cancellationToken);
         try
         {
             EnsureRunning();
-            var response = await _commands!.RequestAsync("reload", cancellationToken);
-            if (!string.Equals(response, "reload-ok", StringComparison.Ordinal))
+            var command = directMode ? "reload-direct" : "reload";
+            var response = await _commands!.RequestAsync(command, cancellationToken);
+            if (!string.Equals(response, command + "-ok", StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
                     $"刷新游戏失败：{response ?? "原生宿主已退出"}");
@@ -332,9 +357,9 @@ internal sealed class NativeFlashHostController : IDisposable
             var restoreCommands = NativeHostReloadCommands.Create(
                 _hostWidth,
                 _hostHeight);
-            foreach (var command in restoreCommands.Skip(1))
+            foreach (var restoreCommand in restoreCommands.Skip(1))
             {
-                SendCommand(command);
+                SendCommand(restoreCommand);
             }
         }
         finally

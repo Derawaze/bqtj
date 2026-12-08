@@ -5,6 +5,61 @@ namespace BqtjLauncher.Application.Tests;
 /// <summary>合成场景与匿名图标夹具验证通关、几何及物品分类，不包含用户账号数据。</summary>
 public sealed class SkyTopSceneVisionTests
 {
+    [Fact]
+    public void PartsModeFindsAGearPileInRecordedBattleLoot()
+    {
+        var image = ReadFixture("sky-top-layered-reward-drops.png", 454, 251);
+        var catalog = SkyTopDropVision.Load("天空顶", SkyTopDropVision.PartsPurpose);
+        var drops = SkyTopDropVision.Find(image, null, null, catalog);
+        Assert.All(drops, item => Assert.True(item.Kind is SkyTopDropVision.DropKind.Weapon or SkyTopDropVision.DropKind.Equipment));
+        Assert.True(SkyTopFixedSweep.PartsPickupArea(drops, null) is not null,
+            string.Join(", ", drops.Select(item => $"{item.Kind}: {item.Bounds}")));
+    }
+
+    [Fact]
+    public void PartsModeUsesNoCoinOrSupplyTemplatesAndIgnoresVisibleSupplies()
+    {
+        var catalog = SkyTopDropVision.Load("天空顶", SkyTopDropVision.PartsPurpose);
+        Assert.All(catalog.Patterns, item => Assert.True(item.Kind is SkyTopDropVision.DropKind.Weapon or SkyTopDropVision.DropKind.Equipment));
+        Assert.Empty(SkyTopDropVision.Find(ReadFixture("sky-top-supplies.png"), null, null, catalog));
+    }
+
+    [Theory]
+    [InlineData("000")]
+    [InlineData("001")]
+    [InlineData("002")]
+    public void PartsModeChoosesTheStackedGearOnTheOppositeSideOfTheScreen(string frame)
+    {
+        var image = ReadFixture($"sky-top-parts-stacked-{frame}.png", 35, 150);
+        var catalog = SkyTopDropVision.Load("天空顶", SkyTopDropVision.PartsPurpose);
+        var player = new ScriptRect(910, 50, 12, 20);
+        var drops = SkyTopDropVision.Find(image, player, new(449, 357, 23, 43), catalog);
+        var pile = SkyTopFixedSweep.PartsPickupArea(drops, player);
+        Assert.True(pile is { X: < 150 } && pile.Value.X + pile.Value.Width < 220,
+            string.Join(", ", drops.Select(item => $"{item.Kind}: {item.Bounds}")));
+    }
+
+    [Theory]
+    [InlineData("000")]
+    [InlineData("001")]
+    [InlineData("002")]
+    public void PartsModeRecognizesDenseLootAcrossItsAnimationFrames(string frame)
+    {
+        var image = ReadFixture($"sky-top-parts-dense-{frame}.png", 264, 165);
+        var catalog = SkyTopDropVision.Load("天空顶", SkyTopDropVision.PartsPurpose);
+        var drops = SkyTopDropVision.Find(image, new(910, 59, 12, 20), new(449, 358, 23, 43), catalog);
+        var pile = SkyTopFixedSweep.PartsPickupArea(drops, null);
+        Assert.True(pile is { X: >= 250 and <= 293 } && pile.Value.X + pile.Value.Width is >= 375 and <= 440,
+            string.Join(", ", drops.Select(item => $"{item.Kind}: {item.Bounds}")));
+    }
+
+    [Fact]
+    public void BattleSidebarReadsTheChevronEvenWithoutRecognizingTheTitle()
+    {
+        Assert.True(OfficialScriptExecutor.HasBattleSidebar(ReadFixture("sky-top-sidebar-expanded.png", 768, 165)));
+        Assert.False(OfficialScriptExecutor.HasBattleSidebar(ReadFixture("sky-top-parts-dense-000.png", 264, 165)));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -21,6 +76,56 @@ public sealed class SkyTopSceneVisionTests
         }
         Assert.Equal(new BqtjLauncher.Application.ScriptRect(910, 48, 12, 20), SkyTopSceneVision.FindPlayer(image));
         Assert.Equal(SkyTopSceneVision.FindPlayer(image), SkyTopSceneVision.FindTopEdgePlayer(image));
+    }
+
+    [Fact]
+    public void HealthDimmedByTheMiniMapStillLocatesThePlayerAtTheTopRight()
+    {
+        var image = ReadFixture("sky-top-minimap-health.png", 880, 5);
+        Assert.Equal(new BqtjLauncher.Application.ScriptRect(910, 54, 12, 20), SkyTopSceneVision.FindPlayer(image));
+        Assert.Equal(SkyTopSceneVision.FindPlayer(image), SkyTopSceneVision.FindTopEdgePlayer(image));
+    }
+
+    [Fact]
+    public void HealthDimmedByTheRewardBannerStillLocatesThePlayer()
+    {
+        var image = ReadFixture("sky-top-dimmed-reward-health.png", 424, 2);
+        Assert.Equal(new BqtjLauncher.Application.ScriptRect(470, 47, 12, 20), SkyTopSceneVision.FindPlayer(image));
+        Assert.Equal(SkyTopSceneVision.FindPlayer(image), SkyTopSceneVision.FindTopEdgePlayer(image));
+    }
+
+    [Fact]
+    public void LayeredCodicesBesideABloodStoneRemainTwoPickupTargets()
+    {
+        var image = ReadFixture("sky-top-layered-reward-drops.png", 454, 251);
+        var drops = SkyTopDropVision.Find(image, null, null);
+        Assert.Contains(drops, item => item.Kind == SkyTopDropVision.DropKind.HadesCodex && item.Required && item.Bounds.X is >= 518 and <= 548);
+        Assert.Contains(drops, item => item.Kind == SkyTopDropVision.DropKind.HadesCodex && item.Required && item.Bounds.X is >= 586 and <= 605);
+    }
+
+    [Fact]
+    public void TheLifeCatalystAndNearbyGlowAreNotColdGems()
+    {
+        var image = ReadFixture("sky-top-layered-reward-drops.png", 454, 251);
+        var drops = SkyTopDropVision.Find(image, null, null);
+        Assert.Contains(drops, item => item.Kind == SkyTopDropVision.DropKind.LifeCatalyst);
+        Assert.DoesNotContain(drops, item => item.Kind == SkyTopDropVision.DropKind.ColdGem && item.Bounds.X is >= 680 and <= 725);
+    }
+
+    [Fact]
+    public void SlenderRotatedExitWithDarkGoldBodyStillProvidesAPickupAnchor()
+    {
+        var image = ReadFixture("sky-top-slender-exit.png", 431, 351);
+        Assert.Equal(new BqtjLauncher.Application.ScriptRect(450, 358, 22, 42), SkyTopSceneVision.FindExitArrow(image));
+        Assert.Equal(new BqtjLauncher.Application.ScriptRect(450, 358, 22, 42), SkyTopSceneVision.FindBattleExitArrow(image));
+    }
+
+    [Fact]
+    public void SharedBattleExitHandlesAnArrowWiderThanTheOriginalMaterialRule()
+    {
+        var image = ReadFixture("shura-wide-exit.png", 707, 324);
+        Assert.Null(SkyTopSceneVision.FindExitArrow(image));
+        Assert.Equal(new BqtjLauncher.Application.ScriptRect(718, 339, 64, 28), SkyTopSceneVision.FindBattleExitArrow(image));
     }
 
     [Theory]
@@ -86,7 +191,7 @@ public sealed class SkyTopSceneVisionTests
     {
         // 本体距人物超过实际拾取半径，却在旧55px排除区内；不能因此报告拾取完成。
         var image = Image(); Fill(image, 0, 0, 950, 600, 15, 23, 90);
-        using var icon = new Bitmap(System.IO.Path.Combine(SkyTopDropVision.ResourceDirectory, file));
+        using var icon = new Bitmap(System.IO.Path.Combine(SkyTopDropVision.ResourceDirectory, "maps", "sky-top", file));
         for (var y = 0; y < icon.Height; y++) for (var x = 0; x < icon.Width; x++)
         {
             var color = icon.GetPixel(x, y);
@@ -143,7 +248,7 @@ public sealed class SkyTopSceneVisionTests
     public void ARewardIconCrossingTheBottomOfTheOverlayCannotSeedPickup()
     {
         var image = Image(); Fill(image, 0, 0, 950, 600, 15, 23, 90);
-        using var icon = new Bitmap(System.IO.Path.Combine(SkyTopDropVision.ResourceDirectory, "hades-codex.png"));
+        using var icon = new Bitmap(System.IO.Path.Combine(SkyTopDropVision.ResourceDirectory, "maps", "sky-top", "hades-codex.png"));
         for (var y = 0; y < icon.Height; y++) for (var x = 0; x < icon.Width; x++)
         {
             var color = icon.GetPixel(x, y);
@@ -393,15 +498,62 @@ public sealed class SkyTopSceneVisionTests
         Assert.NotNull(SkyTopSceneVision.FindExitArrow(rotated));
     }
 
+    [Theory]
+    [InlineData("008", 639, 38)]
+    [InlineData("010", 831, 60)]
+    [InlineData("012", 166, 341)]
+    [InlineData("015", 745, 62)]
+    [InlineData("017", 651, 51)]
+    [InlineData("018", 654, 60)]
+    [InlineData("017", 24, 51)]
+    [InlineData("017", 651, 28)]
+    public void OrangeDropsAndBattleEffectsAreNotShuraExitArrows(string frame, int x, int y)
+    {
+        // 回放原坐标，并把同一掉落移到左/上边缘，避免仅靠位置排除、换个位置又误报。
+        var image = ReadFixture($"shura-false-exit-{frame}.png", x, y);
+        Assert.Null(SkyTopSceneVision.FindBattleExitArrow(image));
+    }
+
+    [Theory]
+    [InlineData("003", 270, 247)]
+    [InlineData("009", 305, 138)]
+    [InlineData("015", 120, 230)]
+    public void APlayerWingInBailuTownIsNotAShuraExit(string frame, int x, int y)
+    {
+        // 白鹭镇实图只留人物、血条及翅膀。波次漏读时这块金色翼面曾通过箭头形状筛选。
+        var image = ReadFixture($"shura-player-wing-{frame}.png", x, y);
+        Assert.Null(SkyTopSceneVision.FindBattleExitArrow(image));
+    }
+
+    [Fact]
+    public void WotuzhenCombatFlareIsNotAShuraExit()
+    {
+        var image = ReadFixture("shura-false-exit-wotuzhen-flare.png", 603, 329);
+        Assert.Null(SkyTopSceneVision.FindBattleExitArrow(image));
+    }
+
+    [Fact]
+    public void AWideGoldShapeWithoutThePaleOutlineIsNotAShuraExit()
+    {
+        var image = Image();
+        Fill(image, 718, 345, 39, 16, 230, 160, 10);
+        for (var offset = 0; offset < 25; offset++)
+        {
+            var halfHeight = 14 - offset * 14 / 25;
+            Fill(image, 757 + offset, 353 - halfHeight, 1, 2 * halfHeight, 230, 160, 10);
+        }
+        Assert.Null(SkyTopSceneVision.FindBattleExitArrow(image));
+    }
+
     // 夹具仅有匿名HUD或图标，不含账号、角色名或完整背包；小图保持原坐标放入标准画面。
-    private static ScriptPixels ReadFixture(string file)
+    private static ScriptPixels ReadFixture(string file, int x = 0, int y = 0)
     {
         using var bitmap = new System.Drawing.Bitmap(System.IO.Path.Combine(AppContext.BaseDirectory, "Fixtures", file));
         var data = bitmap.LockBits(new(0, 0, bitmap.Width, bitmap.Height), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
         var image = Image();
         try
         {
-            for (var row = 0; row < bitmap.Height; row++) System.Runtime.InteropServices.Marshal.Copy(data.Scan0 + row * data.Stride, image.Bgr, row * 950 * 3, bitmap.Width * 3);
+            for (var row = 0; row < bitmap.Height; row++) System.Runtime.InteropServices.Marshal.Copy(data.Scan0 + row * data.Stride, image.Bgr, ((y + row) * 950 + x) * 3, bitmap.Width * 3);
         }
         finally { bitmap.UnlockBits(data); }
         return image;

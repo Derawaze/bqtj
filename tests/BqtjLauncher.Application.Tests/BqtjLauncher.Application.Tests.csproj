@@ -20,6 +20,8 @@
     <Using Include="Xunit" />
     <None Update="Fixtures\sky-top-*.png" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures\official-completed-header.png" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures\shura-*.png" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures\cangmu-*.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

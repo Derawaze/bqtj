@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using BqtjLauncher.Application;
 using BqtjLauncher.Domain;
 using WinFormsDockStyle = System.Windows.Forms.DockStyle;
 using WinFormsPanel = System.Windows.Forms.Panel;
@@ -20,7 +21,6 @@ using WpfHorizontalAlignment = System.Windows.HorizontalAlignment;
 using WpfKeyEventArgs = System.Windows.Input.KeyEventArgs;
 using WpfMenuItem = System.Windows.Controls.MenuItem;
 using WpfMessageBox = System.Windows.MessageBox;
-using WpfOrientation = System.Windows.Controls.Orientation;
 using WpfSeparator = System.Windows.Controls.Separator;
 
 namespace BqtjLauncher.Runtime.Flash;
@@ -28,9 +28,15 @@ namespace BqtjLauncher.Runtime.Flash;
 /// <summary>承载单账号游戏、工具栏与加载层；窗口档位只改变客户区，游戏缩放交给原生宿主。</summary>
 public sealed class FlashHostWindow : Window, IDisposable
 {
+    private WindowScriptTarget? _windowScriptTarget;
+    private WindowScriptWindow? _windowScriptWindow;
+    private readonly WindowCloseGuard _closeGuard;
     private AutomationSessionServer? _automationServer;
     private readonly bool _backgroundAutomation;
+    private readonly bool _supportsDirectMode;
     private bool _automationWindowLocked;
+    private bool _directFlashMode;
+    private bool _changingFlashMode;
     private readonly Guid _accountId;
     internal const int NativeGameWidth = 950;
     internal const int NativeGameHeight = 600;
@@ -57,6 +63,8 @@ public sealed class FlashHostWindow : Window, IDisposable
     private WpfButton? _scaleButton;
     private WpfButton? _muteButton;
     private WpfButton? _reloadButton;
+    private WpfButton? _directModeButton;
+    private WpfButton? _scriptsButton;
     private WindowsFormsHost? _gameHost;
     private TextBlock? _loadingText;
     private Grid? _gameArea;
@@ -86,6 +94,10 @@ public sealed class FlashHostWindow : Window, IDisposable
         options.Validate();
         _accountId = accountId;
         _backgroundAutomation = automationSessionId.HasValue;
+        _supportsDirectMode = (options.GamePageUri.Host is "sbai.4399.com" or "sda.4399.com")
+            && GamePageHtml.TryValidate(options.GamePageUri.AbsoluteUri, out _)
+            && options.GamePageUri.AbsolutePath == "/4399swf/upload_swf/ftp15/linxy/20150324/gun/v3740aa.htm";
+        _directFlashMode = _supportsDirectMode;
         _automationWindowLocked = _backgroundAutomation;
         _credential = credential;
         _flashHost = new NativeFlashHostController(
@@ -142,10 +154,16 @@ public sealed class FlashHostWindow : Window, IDisposable
         };
         PreviewKeyDown += OnPreviewKeyDown;
         DpiChanged += OnAutomationDpiChanged;
+        StateChanged += OnAutomationWindowRestored;
         // 窗口级热键在 OnSourceInitialized 注册；宿主输出行只用于现场日志。
         _flashHost.LineObserver = line =>
             _reportDiagnostic?.Invoke($"宿主输出：{line}");
+        _flashHost.LoginDiagnosticObserver = message => _reportDiagnostic?.Invoke(message);
 
+        if ((controlSessionId ?? automationSessionId) is { } windowSession) _windowScriptTarget = new(accountId, windowSession);
+        _closeGuard = new(this,
+            () => Task.FromResult<string?>(_automationWindowLocked ? "脚本正在运行，关闭游戏窗口会中断这个账号的任务。确定关闭？" : null),
+            warning => WpfMessageBox.Show(this, warning, "关闭游戏窗口", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes);
         Content = BuildLayout();
         if ((controlSessionId ?? automationSessionId) is { } sessionId) EnableAutomation(sessionId);
     }
@@ -158,6 +176,14 @@ public sealed class FlashHostWindow : Window, IDisposable
             {
                 token.ThrowIfCancellationRequested();
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                if (request.Command == "allow-close")
+                {
+                    // 已认证的面板正常收尾或退出，不再触发手动关窗确认。
+                    _closeGuard.Approve();
+                    return new AutomationSessionPipe.Response(sessionId);
+                }
+                if (_changingFlashMode && (request.Command is "target" or "lock-window"))
+                    return new AutomationSessionPipe.Response(sessionId, Error: "unavailable");
                 if (request.Command == "target")
                     return new AutomationSessionPipe.Response(sessionId,
                         AutomationTargetScanner.Read(sessionId, _accountId, _flashHost.AutomationProcessId, _surface.Handle));
@@ -236,6 +262,7 @@ public sealed class FlashHostWindow : Window, IDisposable
             if (!_disposed && _reloadButton is not null)
             {
                 _reloadButton.IsEnabled = true;
+                UpdateRenderingControls();
             }
         }
         catch (Exception exception) when (
@@ -323,6 +350,7 @@ public sealed class FlashHostWindow : Window, IDisposable
         _disposed = true;
         _lifetime.Cancel();
         _automationServer?.Dispose();
+        _windowScriptWindow?.Close();
         _flashHost.Dispose();
         // 热键是系统级资源，窗口关闭时必须释放，否则同一账号再次启动容器会注册失败。
         var handle = new WindowInteropHelper(this).Handle;
@@ -354,39 +382,7 @@ public sealed class FlashHostWindow : Window, IDisposable
     {
         _reloadButton = CreateButton("刷新游戏");
         _reloadButton.IsEnabled = false;
-        _reloadButton.Click += async (_, _) =>
-        {
-            try
-            {
-                _reloadButton.IsEnabled = false;
-                await ReloadAndRevealAsync(_lifetime.Token);
-            }
-            catch (Exception exception) when (
-                exception is InvalidOperationException
-                    or ObjectDisposedException
-                    or IOException
-                    or TimeoutException)
-            {
-                if (_lifetime.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                WpfMessageBox.Show(
-                    this,
-                    exception.Message,
-                    "刷新失败",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-            }
-            finally
-            {
-                if (!_disposed && _reloadButton is not null)
-                {
-                    _reloadButton.IsEnabled = true;
-                }
-            }
-        };
+        _reloadButton.Click += async (_, _) => await RefreshFromToolbarAsync(_directFlashMode);
 
         _speedButton = CreateButton("变速");
         _speedButton.ToolTip = "本地播放倍率；F3 与上一档倍率互换";
@@ -420,23 +416,53 @@ public sealed class FlashHostWindow : Window, IDisposable
         _muteButton.Click += (_, _) => ToggleMuted();
         UpdateMuteButton();
 
-        var buttons = new StackPanel
+        // 各入口随窗口宽度等分，窄窗口也保持一行。
+        var buttons = new System.Windows.Controls.Primitives.UniformGrid
         {
-            Orientation = WpfOrientation.Horizontal,
-            HorizontalAlignment = WpfHorizontalAlignment.Left,
+            Rows = 1,
         };
         buttons.Children.Add(_reloadButton);
+        if (_supportsDirectMode)
+        {
+            _directModeButton = CreateButton("开启 3D");
+            ToolTipService.SetShowOnDisabled(_directModeButton, true);
+            _directModeButton.Click += async (_, _) => await RefreshFromToolbarAsync(!_directFlashMode);
+            buttons.Children.Add(_directModeButton);
+        }
         buttons.Children.Add(_speedButton);
         buttons.Children.Add(scale);
         buttons.Children.Add(_muteButton);
+        _scriptsButton = CreateButton("窗口脚本");
+        ToolTipService.SetShowOnDisabled(_scriptsButton, true);
+        _scriptsButton.Click += (_, _) => OpenWindowScript();
+        buttons.Children.Add(_scriptsButton);
         buttons.Children.Add(back);
+        UpdateRenderingControls();
 
         var toolbar = new Grid
         {
-            Height = 42,
+            MinHeight = 42,
             Background = new SolidColorBrush(WpfColor.FromRgb(28, 33, 43)),
         };
         toolbar.Children.Add(buttons);
+        // Flash画面由独立原生子窗口承载，拖放接收区放在WPF工具栏，避免原生窗口吞掉拖放事件。
+        toolbar.AllowDrop = true;
+        toolbar.DragOver += (_, args) =>
+        {
+            args.Effects = args.Data.GetDataPresent(WindowScriptRequest.DragFormat) ? System.Windows.DragDropEffects.Copy : System.Windows.DragDropEffects.None;
+            args.Handled = true;
+        };
+        toolbar.Drop += (_, args) =>
+        {
+            if (args.Data.GetData(WindowScriptRequest.DragFormat) is not string json) return;
+            try
+            {
+                var script = System.Text.Json.JsonSerializer.Deserialize<WindowScriptRequest>(json)
+                    ?? throw new InvalidDataException("脚本内容为空。");
+                OpenWindowScript(script); args.Handled = true;
+            }
+            catch (Exception error) { WpfMessageBox.Show(this, error.Message, "窗口脚本"); }
+        };
 
         _gameHost = new WindowsFormsHost { Child = _surface, Visibility = Visibility.Hidden };
         _loadingText = new TextBlock
@@ -455,6 +481,66 @@ public sealed class FlashHostWindow : Window, IDisposable
         root.Children.Add(toolbar);
         root.Children.Add(_gameArea);
         return root;
+    }
+
+    /// <summary>菜单与拖放共用参数窗口；绑定构造时签发的会话，不读取面板当前选中账号。</summary>
+    private void OpenWindowScript(WindowScriptRequest? script = null)
+    {
+        if (_windowScriptTarget is null) return;
+        if (_changingFlashMode) throw new InvalidOperationException("游戏正在刷新，等画面出现后再运行脚本。");
+        if (_windowScriptWindow is null)
+        {
+            _windowScriptWindow = new(new WindowScriptClient(_panelProcessId, _windowScriptTarget), _baseTitle, script) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+            _windowScriptWindow.Closed += (_, _) => _windowScriptWindow = null;
+        }
+        else if (script is not null) _windowScriptWindow.AcceptScript(script);
+        _windowScriptWindow.Show(); _windowScriptWindow.Activate();
+    }
+
+    /// <summary>两种渲染模式都能运行脚本，切换时等游戏重载完成再接管新控件。</summary>
+    private void UpdateRenderingControls()
+    {
+        if (_directModeButton is not null)
+        {
+            _directModeButton.Content = _directFlashMode ? "关闭 3D" : "开启 3D";
+            _directModeButton.IsEnabled = _reloadButton?.IsEnabled == true && !_automationWindowLocked;
+            _directModeButton.ToolTip = _automationWindowLocked ? "请先结束本窗口脚本"
+                : _directFlashMode ? "刷新并关闭 3D" : "刷新并开启 3D";
+        }
+        if (_scriptsButton is not null)
+        {
+            _scriptsButton.IsEnabled = _windowScriptTarget is not null && !_changingFlashMode;
+            _scriptsButton.ToolTip = _changingFlashMode
+                ? "等游戏刷新完成后运行脚本" : "将脚本管理中的操作拖到这里，确认参数后开始";
+        }
+    }
+
+    /// <summary>普通刷新沿用当前模式，只有 3D 按钮改变此窗口的模式。</summary>
+    private async Task RefreshFromToolbarAsync(bool directMode)
+    {
+        if (_reloadButton?.IsEnabled != true) return;
+        if (_automationWindowLocked && directMode != _directFlashMode) return;
+        _changingFlashMode = directMode != _directFlashMode;
+        _reloadButton.IsEnabled = false;
+        UpdateRenderingControls();
+        try
+        {
+            await ReloadAndRevealAsync(directMode, _lifetime.Token);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException or IOException or TimeoutException)
+        {
+            if (!_lifetime.IsCancellationRequested)
+                WpfMessageBox.Show(this, exception.Message, "刷新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _changingFlashMode = false;
+            if (!_disposed)
+            {
+                _reloadButton.IsEnabled = true;
+                UpdateRenderingControls();
+            }
+        }
     }
 
     /// <summary>串行完成“等待稳定并显示”，防止旧刷新计时器提前显示新浏览器。</summary>
@@ -476,14 +562,15 @@ public sealed class FlashHostWindow : Window, IDisposable
     }
 
     /// <summary>刷新与其稳定等待属于同一事务；下一次刷新必须等本次显示完成。</summary>
-    private async Task ReloadAndRevealAsync(CancellationToken cancellationToken)
+    private async Task ReloadAndRevealAsync(bool directMode, CancellationToken cancellationToken)
     {
         await _loadGate.WaitAsync(cancellationToken);
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             SetLoading(true);
-            await _flashHost.ReloadAsync(cancellationToken);
+            await _flashHost.ReloadAsync(directMode, cancellationToken);
+            _directFlashMode = directMode;
             await _flashHost.WaitForDisplayReadyAsync(cancellationToken);
             await HoldBlackFrameAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
@@ -705,18 +792,32 @@ public sealed class FlashHostWindow : Window, IDisposable
 
     /// <summary>跨显示器DPI变化后重新校准脚本画面的物理像素；锁定期间不能要求用户再点100%。</summary>
     private async void OnAutomationDpiChanged(object sender, System.Windows.DpiChangedEventArgs args)
+        => await RefitLockedViewportAsync();
+
+    private async void OnAutomationWindowRestored(object? sender, EventArgs args)
     {
-        if (!_automationWindowLocked) return;
+        if (WindowState == WindowState.Normal) await RefitLockedViewportAsync();
+    }
+
+    /// <summary>最小化时保留等待，恢复可见后重新校准实际像素。</summary>
+    private async Task RefitLockedViewportAsync()
+    {
+        if (!_automationWindowLocked || WindowState == WindowState.Minimized) return;
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Loaded);
-        if (_disposed || !_automationWindowLocked) return;
+        if (_disposed || !_automationWindowLocked || WindowState == WindowState.Minimized) return;
         await FitWindowToGameScaleAsync(1m);
         SynchronizeViewport();
     }
     /// <summary>接管已有窗口时校准为100%，不写偏好、不激活；最小化保留暂停状态。</summary>
     private async Task AcquireAutomationWindowLockAsync()
     {
-        if (_automationWindowLocked) return;
+        if (_automationWindowLocked)
+        {
+            await RefitLockedViewportAsync();
+            return;
+        }
         _automationWindowLocked = true;
+        UpdateRenderingControls();
         _isFullScreen = false;
         _windowScale = 1m;
         _startupAppliedScale = 1m;
@@ -742,6 +843,7 @@ public sealed class FlashHostWindow : Window, IDisposable
     {
         if (!_automationWindowLocked) return;
         _automationWindowLocked = false;
+        UpdateRenderingControls();
         if (_scaleButton is not null)
         {
             _scaleButton.IsEnabled = true;
@@ -793,8 +895,9 @@ public sealed class FlashHostWindow : Window, IDisposable
         var targetWidth = checked((int)(NativeGameWidth * scale));
         var targetHeight = checked((int)(NativeGameHeight * scale));
         var actualSize = await FitClientAreaAsync(targetWidth, targetHeight);
-        var reachedRequestedSize = Math.Abs(actualSize.Width - targetWidth) <= 1
-            && Math.Abs(actualSize.Height - targetHeight) <= 1;
+        // 锁定时保持目标档位，普通显示才允许回退到屏幕可容纳的较小档位。
+        var reachedRequestedSize = _automationWindowLocked
+            || GameWindowSizing.IsClientAreaFitted(actualSize.Width, actualSize.Height, targetWidth, targetHeight, scale == 1m);
         var appliedScale = reachedRequestedSize
             ? scale
             : GameWindowSizing.CalculateContainedScale(
@@ -827,6 +930,8 @@ public sealed class FlashHostWindow : Window, IDisposable
         int targetWidth,
         int targetHeight)
     {
+        var requireFullViewport = targetWidth == NativeGameWidth && targetHeight == NativeGameHeight;
+        var previous = (Width: 0, Height: 0);
         for (var attempt = 0; attempt < 4 && !_disposed; attempt++)
         {
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Loaded);
@@ -837,22 +942,24 @@ public sealed class FlashHostWindow : Window, IDisposable
                 return (Math.Max(1, clientWidth), Math.Max(1, clientHeight));
             }
 
-            if (Math.Abs(clientWidth - targetWidth) <= 1
-                && Math.Abs(clientHeight - targetHeight) <= 1)
+            if (GameWindowSizing.IsClientAreaFitted(clientWidth, clientHeight, targetWidth, targetHeight, requireFullViewport))
             {
                 return (clientWidth, clientHeight);
             }
 
             var dpi = VisualTreeHelper.GetDpi(this);
+            // 同一个欠尺寸结果重复时，多留一个物理像素，跨过分数DPI的布局舍入点。
+            var repeated = requireFullViewport && previous == (clientWidth, clientHeight);
+            previous = (clientWidth, clientHeight);
             var newWidth = GameWindowSizing.AdjustWindowDimension(
                 ActualWidth,
                 clientWidth,
-                targetWidth,
+                repeated && clientWidth < targetWidth ? targetWidth + 1 : targetWidth,
                 dpi.DpiScaleX);
             var newHeight = GameWindowSizing.AdjustWindowDimension(
                 ActualHeight,
                 clientHeight,
-                targetHeight,
+                repeated && clientHeight < targetHeight ? targetHeight + 1 : targetHeight,
                 dpi.DpiScaleY);
             Width = Math.Max(MinWidth, newWidth);
             Height = Math.Max(MinHeight, newHeight);
@@ -1014,10 +1121,11 @@ public sealed class FlashHostWindow : Window, IDisposable
     private static WpfButton CreateButton(string text) => new()
     {
         Content = text,
-        Width = 104,
+        Width = double.NaN,
         Height = 30,
+        MinHeight = 30,
         Margin = new Thickness(4, 6, 4, 6),
-        Padding = new Thickness(12, 2, 12, 2),
+        Padding = new Thickness(8, 2, 8, 2),
         Background = new SolidColorBrush(WpfColor.FromRgb(55, 65, 82)),
         Foreground = WpfBrushes.White,
         BorderThickness = new Thickness(0),

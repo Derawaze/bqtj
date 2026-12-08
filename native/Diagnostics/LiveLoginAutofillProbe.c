@@ -90,7 +90,7 @@ int main(void)
         MSG message;
         while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); }
         if (GetTickCount() - last >= 500) { login_tick(g_browser); last = GetTickCount(); }
-        if (g_login_done && !filled_at) filled_at = GetTickCount();
+        if ((g_login_evidence & LOGIN_FIELDS) && !filled_at) filled_at = GetTickCount();
         if (filled_at && GetTickCount() - filled_at >= 5000) break;
         Sleep(10);
     }
@@ -99,7 +99,8 @@ int main(void)
     if (dispatch) IDispatch_QueryInterface(dispatch, &IID_IHTMLDocument2, (void **)&document);
     if (document) { inspect_document(document, 0); IHTMLDocument2_Release(document); }
     if (dispatch) IDispatch_Release(dispatch);
-    BOOL passed = g_login_done && g_verified_fields == 3;
+    /* 此探针不提交，依据虚构字段的实际保留结果，不能借用生产提交锁。 */
+    BOOL passed = g_verified_fields == 3;
     printf("live-autofill: %s (both synthetic fields retained=%d)\n", passed ? "PASS" : "FAIL", g_verified_fields == 3); fflush(stdout);
     detach_login_events(); IWebBrowser2_Stop(g_browser); IWebBrowser2_Release(g_browser);
     DestroyWindow(g_host_window); OleUninitialize();

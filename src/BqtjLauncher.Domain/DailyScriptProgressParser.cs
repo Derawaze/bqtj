@@ -15,7 +15,7 @@ public static partial class DailyScriptProgressParser
     {
         ArgumentNullException.ThrowIfNull(lines);
         var names = scriptName is null ? new[] { "日常操作复制", "日常操作" } : [Compact(scriptName)];
-        var pattern = new Regex(@"\A[✓✔√/]?(?:" + string.Join("|", names.Select(Regex.Escape)) + @")([0-9]+)/([0-9]+)\z", RegexOptions.CultureInvariant);
+        var pattern = new Regex(@"\A[✓✔√/wWvV]?(?:" + string.Join("|", names.Select(Regex.Escape)) + @")([0-9]+)/([0-9]+)\z", RegexOptions.CultureInvariant);
         string? header = null;
         foreach (var line in lines)
         {
@@ -35,7 +35,7 @@ public static partial class DailyScriptProgressParser
         return new DailyScriptProgress(completed, total);
     }
 
-    // 实机OCR曾将标题勾形装饰读成斜杠；只允许在标题前出现，完成绿勾另由同帧像素确认。
+    // 实机OCR曾将标题勾形装饰读成斜杠或w、V等字母；只允许在标题前出现，完成绿色状态标记另由同帧像素确认。
     // 数字部分仍精确解析，不把O、l等猜成数字。
     private static string Compact(string text)
         => string.Concat(text.Normalize(NormalizationForm.FormKC).Where(character => !char.IsWhiteSpace(character)));

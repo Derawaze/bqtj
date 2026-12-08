@@ -1,0 +1,50 @@
+{
+  "map": "苍木道",
+  "profiles": [
+    {
+      "purpose": "daily-materials",
+      "pickup": ["scarce-box"],
+      "recognize": ["scarce-box", "voucher"],
+      "includeSharedPickup": true
+    }
+  ],
+  "items": [
+    {
+      "id": "scarce-box",
+      "name": "稀零箱",
+      "kind": "Material",
+      "patterns": [
+        {
+          "image": "scarce-box.png",
+          "scales": [0.6, 0.7, 0.8, 0.9, 1.0, 1.1],
+          "threshold": 0.88,
+          "masked": false
+        },
+        {
+          "image": "scarce-box-battle.png",
+          "scales": [0.9, 1.0, 1.1],
+          "threshold": 0.9,
+          "masked": false
+        },
+        {
+          "image": "scarce-box-stable.png",
+          "scales": [1.0],
+          "threshold": 0.88,
+          "masked": true
+        },
+        {
+          "image": "scarce-box-ground-battle.png",
+          "scales": [1.0],
+          "threshold": 0.91,
+          "masked": true
+        },
+        {
+          "image": "scarce-box-upper-occluded.png",
+          "scales": [1.0],
+          "threshold": 0.94,
+          "masked": true
+        }
+      ]
+    }
+  ]
+}

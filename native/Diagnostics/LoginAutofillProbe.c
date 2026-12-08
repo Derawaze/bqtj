@@ -43,6 +43,18 @@ static BOOL has_value(IHTMLDocument2 *document, const wchar_t *id, const wchar_t
 }
 
 static unsigned submit_clicks;
+static const char *observed_state;
+static const char *observed_role;
+static long observed_code;
+static long observed_mode;
+static unsigned mode_reports;
+static void capture_observation(unsigned int generation, const char *state, const char *role,
+    unsigned int evidence, long code)
+{
+    (void)generation; (void)evidence;
+    observed_state = state; observed_role = role; observed_code = code;
+    if (!strcmp(state, "document-mode")) { observed_mode = code; ++mode_reports; }
+}
 /* 在真实 DOM 的 onclick 上截获测试提交并取消默认行为，夹具绝不发出网络请求。 */
 static HRESULT STDMETHODCALLTYPE count_submit(IDispatch *self, DISPID id, REFIID iid, LCID locale, WORD flags,
     DISPPARAMS *args, VARIANT *result, EXCEPINFO *exception, UINT *error)
@@ -70,7 +82,6 @@ static int verify_submit(const wchar_t *html, unsigned expected_clicks)
     IHTMLDocument2 *document = NULL;
     if (dispatch) IDispatch_QueryInterface(dispatch, &IID_IHTMLDocument2, (void **)&document);
     if (dispatch) IDispatch_Release(dispatch);
-    if (browser) IWebBrowser2_Release(browser);
     if (control) IUnknown_Release(control);
     if (document)
     {
@@ -90,6 +101,7 @@ static int verify_submit(const wchar_t *html, unsigned expected_clicks)
     if (button2) IHTMLElement2_attachEvent(button2, event, &submit_sink, &attached);
     IHTMLDocument2_get_URL(document, &url);
     submit_clicks = 0; g_login_done = FALSE; g_login_auto_submit = TRUE;
+    login_observation_reset();
     /* 离线文档完成解析后与生产入口相同，第二次调用不得再次提交已填写字段。 */
     DWORD start = GetTickCount();
     while (GetTickCount() - start < 1000 && !g_login_done)
@@ -101,6 +113,35 @@ static int verify_submit(const wchar_t *html, unsigned expected_clicks)
     }
     fill_login_document_at_url(document, url);
     int failed = !attached || submit_clicks != expected_clicks;
+    /* 提交被夹具取消后仍停在表单，不能把单次提交锁当成认证完成而停掉观察。 */
+    if (expected_clicks == 1 && login_tick(browser))
+    {
+        printf("login observation: FAIL (stopped immediately after submit)\n");
+        failed = 1;
+    }
+    if (expected_clicks == 1)
+    {
+        /* 模拟提交后平台追加验证码，观察继续，提交锁不能因新状态解开。 */
+        IHTMLElement *body = NULL;
+        IHTMLDocument2_get_body(document, &body);
+        BSTR html_captcha = SysAllocString(L"<input id='captcha'>");
+        if (body)
+        {
+            BSTR position = SysAllocString(L"beforeEnd");
+            HRESULT inserted = IHTMLElement_insertAdjacentHTML(body, position, html_captcha);
+            SysFreeString(position);
+            if (FAILED(inserted)) failed = 1;
+            IHTMLElement_Release(body);
+        }
+        else failed = 1;
+        SysFreeString(html_captcha);
+        fill_login_document_at_url(document, url);
+        if (!g_login_done || submit_clicks != 1 || strcmp(observed_state, "captcha-required"))
+        {
+            printf("post-submit observation: state=%s evidence=%u locked=%d\n", observed_state, g_login_evidence, g_login_done);
+            failed = 1;
+        }
+    }
     if (failed)
     {
         BSTR ready = NULL; IHTMLDocument2_get_readyState(document, &ready);
@@ -113,12 +154,14 @@ static int verify_submit(const wchar_t *html, unsigned expected_clicks)
     if (button) IHTMLElement_Release(button);
     if (doc3) IHTMLDocument3_Release(doc3);
     IHTMLDocument2_Release(document); SysFreeString(id); SysFreeString(event); SysFreeString(url);
+    if (browser) IWebBrowser2_Release(browser);
     DestroyWindow(host); FreeLibrary(atl);
     return failed;
 }
 int main(void)
 {
     OleInitialize(NULL);
+    g_login_observer = capture_observation;
     int failures = 0;
     const wchar_t *url = L"https://ptlogin.4399.com/ptlogin/loginFrame.do";
     if (!login_url_matches(L"https://ptlogin.4399.com/ptlogin/loginFrame.do?x=1", url)
@@ -179,7 +222,11 @@ int main(void)
     wchar_t decoded[8];
     /* 晚于首轮探测才出现的表单仍可填充，验证不依赖单次完成事件。 */
     IHTMLDocument2 *delayed = fixture(L"<body>loading</body>");
+    login_observation_reset();
     if (!delayed || visit_login_frames_at_url(delayed, 0, local_url)) failures++;
+    login_observation_timeout();
+    if (strcmp(observed_state, "timeout") || (g_login_evidence & (LOGIN_FIELDS | LOGIN_AUTHENTICATED))) failures++;
+    login_observation_reset();
     if (delayed)
     {
         IHTMLElement *body = NULL;
@@ -188,8 +235,67 @@ int main(void)
         if (body) { IHTMLElement_put_innerHTML(body, html); IHTMLElement_Release(body); }
         SysFreeString(html);
         if (!visit_login_frames_at_url(delayed, 0, local_url) || !has_value(delayed, L"username", L"synthetic-B")) failures++;
+        if (!(g_login_evidence & LOGIN_FIELDS) || strcmp(observed_state, "fields-ready")) failures++;
         IHTMLDocument2_Release(delayed);
     }
+    /* 公开接口的纯文本重试提示不能被当作空表单，且不得解开提交锁。 */
+    IHTMLDocument2 *retry = fixture(L"<body>\r\n 请稍后再试~\r\n</body>");
+    login_observation_reset();
+    g_login_done = TRUE;
+    g_login_evidence = LOGIN_FIELDS | LOGIN_SUBMITTED;
+    mode_reports = 0; observed_mode = 0;
+    if (retry)
+    {
+        if (fill_login_document_at_url(retry, local_url)) failures++;
+        if (strcmp(observed_state, "platform-retry") || strcmp(observed_role, "login")
+            || !g_login_done || !g_login_observation_finished || mode_reports != 1
+            || observed_mode <= 0 || (g_login_evidence & LOGIN_AUTHENTICATED))
+        {
+            printf("plain retry response: FAIL (state=%s mode=%ld reports=%u)\n", observed_state, observed_mode, mode_reports);
+            failures++;
+        }
+        IHTMLDocument2_Release(retry);
+    }
+    else failures++;
+    retry = fixture(L"<body>请稍后再试～</body>");
+    login_observation_reset();
+    if (retry)
+    {
+        /* 不符合来源时不读取模式或错误提示；本地来源由测试参数显式放行。 */
+        observe_login_document_at_url(retry, L"https://ptlogin.4399.com/ptlogin/login.do");
+        if (strcmp(observed_state, "observing")) failures++;
+        observe_login_document_at_url(retry, local_url);
+        if (strcmp(observed_state, "platform-retry")) failures++;
+        IHTMLDocument2_Release(retry);
+    }
+    else failures++;
+    /* 普通说明文字提到同一句提示，不能被判成纯文本错误响应。 */
+    retry = fixture(L"<body>帮助：遇到请稍后再试~可联系平台。</body>");
+    login_observation_reset();
+    if (retry)
+    {
+        observe_login_document_at_url(retry, local_url);
+        if (!strcmp(observed_state, "platform-retry")) failures++;
+        IHTMLDocument2_Release(retry);
+    }
+    else failures++;
+    g_login_done = FALSE;
+    login_observation_reset();
+    /* 真正走 COM 导航事件入口，只保留来源类别及错误码。 */
+    VARIANT event_args[5];
+    for (int i = 0; i < 5; i++) VariantInit(&event_args[i]);
+    V_VT(&event_args[3]) = VT_BSTR;
+    V_BSTR(&event_args[3]) = SysAllocString(L"https://ptlogin.4399.com/ptlogin/loginFrame.do?token=synthetic-secret");
+    V_VT(&event_args[1]) = VT_I4; V_I4(&event_args[1]) = -2146697211L;
+    DISPPARAMS navigation_error = {event_args, NULL, 5, 0};
+    login_invoke(NULL, 271, &IID_IDispatch, 0, 0, &navigation_error, NULL, NULL, NULL);
+    if (strcmp(observed_state, "navigation-error") || strcmp(observed_role, "login") || observed_code != -2146697211L) failures++;
+    VariantClear(&event_args[3]);
+    V_VT(&event_args[3]) = VT_BSTR;
+    V_BSTR(&event_args[3]) = SysAllocString(L"https://ptlogin.4399.com/ptlogin/login.do?v=1");
+    login_invoke(NULL, 271, &IID_IDispatch, 0, 0, &navigation_error, NULL, NULL, NULL);
+    if (strcmp(observed_state, "navigation-error") || strcmp(observed_role, "login")) failures++;
+    VariantClear(&event_args[3]);
     if (!decode_login_hex("410022000A00", decoded, 8) || wcscmp(decoded, L"A\"\n")
         || decode_login_hex("GG00", decoded, 8) || decode_login_hex("0000", decoded, 8)
         || decode_login_hex("41004200", decoded, 2)) failures++;

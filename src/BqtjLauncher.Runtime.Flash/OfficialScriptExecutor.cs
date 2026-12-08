@@ -26,24 +26,25 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
     public Task BeginAsync(CancellationToken token) => vision.BeginAsync(token);
     public Task EndAsync() => vision.EndAsync();
 
-    public async Task<bool> IsInSaveAsync(AutomationGameSession session, CancellationToken token)
+    public Task<bool> IsInSaveAsync(AutomationGameSession session, CancellationToken token)
+        => IsInSaveAsync(session, (_, _) => { }, token);
+
+    public async Task<bool> IsInSaveAsync(AutomationGameSession session, Action<string, ScriptRunState> stage, CancellationToken token)
     {
-        var frame = await Create(session, (_, _) => { }, token).ReadAsync(new(0, 0, 950, 100)).ConfigureAwait(false);
-        return Unique(frame, text => text == "助理") is not null || HasBattleHud(frame)
-            || frame.Text.Any(line => Compact(line.Text) == "系统");
+        var context = Create(session, stage, token);
+        context.Stage("确认当前游戏存档");
+        var frame = await context.ReadAsync(new(0, 0, 950, 100)).ConfigureAwait(false);
+        if (ShuraSceneVision.HasTownEntry(frame) || Unique(frame, text => text == "助理") is not null || HasBattleHud(frame)
+            || frame.Text.Any(line => Compact(line.Text) == "系统") || ShuraSceneVision.HasList(frame) || HasInventoryPanel(frame)) return true;
+        // 已入档窗口可能停在修罗难度或结算页，不能把被遮住的城镇误当作选档页。
+        frame = await context.ReadAsync(ShuraSceneVision.Full).ConfigureAwait(false);
+        return ShuraSceneVision.HasTownEntry(frame) || Unique(frame, text => text == "助理") is not null || HasBattleHud(frame)
+            || ShuraSceneVision.HasList(frame) || ShuraSceneVision.HasDifficulty(frame) || ShuraSceneVision.HasResult(frame)
+            || ShuraSceneVision.HasRevive(frame) || HasInventoryPanel(frame) || HasOrdinaryResult(frame);
     }
 
-    /// <summary>接管窗口只借助关卡HUD判断当前场景，不依赖刷材料的识图或执行模块。</summary>
-    private static bool HasBattleHud(ScriptVisionFrame frame)
-    {
-        var text = string.Join(" ", frame.Text.Where(line => line.Bounds.X >= 800 && line.Bounds.Y < 75)
-            .OrderBy(line => line.Bounds.X).Select(line => line.Text));
-        var match = System.Text.RegularExpressions.Regex.Match(text, @"(?<!\d)(\d{1,2})\s*/\s*(\d{1,2}?)\s*\d{2}\s*[:：][0-5]\d(?!\d)");
-        return match.Success && int.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) > 0
-            && int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture)
-                <= int.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
-    }
-
+    /// <summary>接管窗口读取固定HUD；BOSS战可能只有计时，没有普通关卡的波数。</summary>
+    private static bool HasBattleHud(ScriptVisionFrame frame) => BattleTimeLimit.ReadSeconds(frame.Text) is not null;
     public async Task<IReadOnlyList<SaveSlot>> ReadSavesAsync(AutomationGameSession session, Action<string> stage, CancellationToken token)
     {
         var context = Create(session, (value, _) => stage(value), token);
@@ -75,7 +76,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             switch (step.Type)
             {
                 case "officialDaily":
-                    await EnterSaveAsync(context, task.SaveNumber).ConfigureAwait(false);
+                    await EnterSaveAsync(context, task.SaveNumber, step.TimeoutSeconds).ConfigureAwait(false);
                     await StartOfficialAsync(context, step.Text).ConfigureAwait(false);
                     await WaitCompletionAsync(context).ConfigureAwait(false);
                     break;
@@ -83,7 +84,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
                     await StartOfficialAsync(context, step.Text).ConfigureAwait(false);
                     await WaitCompletionAsync(context).ConfigureAwait(false);
                     break;
-                case "enterSave": await EnterSaveAsync(context, task.SaveNumber).ConfigureAwait(false); break;
+                case "enterSave": await EnterSaveAsync(context, task.SaveNumber, step.TimeoutSeconds).ConfigureAwait(false); break;
                 case "waitText": await context.WaitTextAsync(region, text => text == Compact(step.Text), step.TimeoutSeconds).ConfigureAwait(false); break;
                 case "clickText":
                     await context.ClickTextAsync(region, text => text == Compact(step.Text), step.OffsetX, step.OffsetY, step.TimeoutSeconds).ConfigureAwait(false);
@@ -130,6 +131,31 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
         _ = speed; // 倍率由队列按会话临时设置，视觉执行器不写用户偏好。
     }
 
+    /// <summary>优先使用已有HUD帧；计时缺字时仅从同一张截图补读小数字，避免波次缺失阻断BOSS超时判断。</summary>
+    private static async Task<bool> HasBattleTimedOutAsync(Context context, ScriptVisionFrame frame)
+    {
+        var seconds = BattleTimeLimit.ReadSeconds(frame.Text);
+        if (seconds <= BattleTimeLimit.Maximum.TotalSeconds) return false;
+        var clock = await context.ReadAsync(BattleTimeLimit.ClockRegion, frame.SnapshotId, ScriptTextStyle.QuotaCounter).ConfigureAwait(false);
+        var numeric = BattleTimeLimit.ReadSeconds(clock.Text);
+        if (numeric is null || numeric <= BattleTimeLimit.Maximum.TotalSeconds)
+        {
+            if (seconds > BattleTimeLimit.Maximum.TotalSeconds)
+                context.Trace("battle-timeout-check", result: $"rejected;hud={seconds};numeric={numeric}");
+            return false;
+        }
+        // 异常长读数还要新截图确认；仍只使用游戏HUD，不另算现实时间或倍率。
+        var fresh = await context.ReadAsync(BattleTimeLimit.ClockRegion).ConfigureAwait(false);
+        var confirmed = BattleTimeLimit.ReadSeconds(fresh.Text);
+        if (confirmed is null)
+        {
+            var freshNumbers = await context.ReadAsync(BattleTimeLimit.ClockRegion, fresh.SnapshotId, ScriptTextStyle.QuotaCounter).ConfigureAwait(false);
+            confirmed = BattleTimeLimit.ReadSeconds(freshNumbers.Text);
+        }
+        var expired = confirmed > BattleTimeLimit.Maximum.TotalSeconds;
+        context.Trace("battle-timeout-check", result: $"{(expired ? "confirmed" : "rejected")};hud={seconds};numeric={numeric};fresh={confirmed}");
+        return expired;
+    }
     private Context Create(AutomationGameSession session, Action<string, ScriptRunState> stage, CancellationToken token)
         => new(session, vision, stage, target => _targets[session.Id] = target, control, _run, trace, token);
 
@@ -139,24 +165,18 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
 
     /// <summary>日常完成后的同档交接；持续检查过渡帧，收起系统及官方侧栏后才交给下一条语句。</summary>
     public async Task DismissDailyPanelsAsync(AutomationGameSession session, Action<string, ScriptRunState> stage, CancellationToken token)
+        => await DismissDailyPanelsAsync(Create(session, stage, token)).ConfigureAwait(false);
+
+    private static async Task DismissDailyPanelsAsync(Context context)
     {
-        var context = Create(session, stage, token);
-        var elapsed = Stopwatch.StartNew(); var pause = context.PausedDuration; var collapseSent = false;
+        var elapsed = Stopwatch.StartNew(); var pause = context.PausedDuration;
         context.Stage("日常收尾：关闭系统面板并收起官方侧栏");
         while (elapsed.Elapsed - (context.PausedDuration - pause) < TimeSpan.FromSeconds(120))
         {
             var frame = await context.ReadAsync(new(0, 0, 950, 600)).ConfigureAwait(false);
-            if (HasSystemMenu(frame)) { await DismissSystemAsync(context).ConfigureAwait(false); continue; }
-            if (HasOfficialSidebar(frame))
-            {
-                if (!collapseSent)
-                {
-                    try { await context.ClickAsync(937, 178).ConfigureAwait(false); collapseSent = true; }
-                    catch (ReobserveException) { continue; }
-                }
-            }
-            else if (Unique(frame, text => text == "助理") is not null) return;
-            await Task.Delay(250, token).ConfigureAwait(false);
+            if (await RecoverUnexpectedPanelAsync(context, frame, returnToTown: true).ConfigureAwait(false)) continue;
+            if (!HasPendingDialog(frame) && Unique(frame, text => text == "助理") is not null) return;
+            await Task.Delay(250, context.Token).ConfigureAwait(false);
         }
         throw new TimeoutException("日常收尾未能确认系统和官方侧栏已收起，已保留窗口。");
     }
@@ -165,39 +185,23 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
         => frame.Text.Any(line => line.Bounds.X >= Sidebar.X && line.Bounds.Y is >= 154 and <= 190
             && System.Text.RegularExpressions.Regex.IsMatch(Compact(line.Text), @"[0-9]+/[0-9]+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant));
 
-    private static async Task DismissSystemAsync(Context context)
-    {
-        var frame = await context.ReadAsync(SystemMenuRegion).ConfigureAwait(false);
-        if (!HasSystemMenu(frame)) return;
-        context.Stage("收起系统面板，继续后续语句");
-        while (true)
-        {
-            try { await context.ClickAsync(825, 44).ConfigureAwait(false); break; }
-            catch (ReobserveException)
-            {
-                frame = await context.ReadAsync(SystemMenuRegion).ConfigureAwait(false);
-                if (!HasSystemMenu(frame)) return;
-            }
-        }
-        var elapsed = Stopwatch.StartNew(); var pause = context.PausedDuration;
-        while (elapsed.Elapsed - (context.PausedDuration - pause) < TimeSpan.FromSeconds(10))
-        {
-            frame = await context.ReadAsync(SystemMenuRegion).ConfigureAwait(false);
-            if (!HasSystemMenu(frame)) return;
-            await Task.Delay(250, context.Token).ConfigureAwait(false);
-        }
-        throw new InvalidOperationException("系统面板未关闭，已保留窗口。");
-    }
+    /// <summary>切换场景前收起遮挡右侧的官方侧栏，只在新画面仍显示侧栏时重试。</summary>
+    private static Task CollapseOfficialSidebarAsync(Context context)
+        => CloseObservedPanelAsync(context, Sidebar, HasOfficialSidebar, (937, 178), "官方日常侧栏");
+
+    private static Task DismissSystemAsync(Context context)
+        => CloseObservedPanelAsync(context, SystemMenuRegion, frame => HasSystemMenu(frame) || HasSettingsPanel(frame),
+            (825, 44), "系统面板");
 
     /// <summary>完成侧栏可能挡住退出按钮；标题和保存按钮共同出现也能确认系统面板。</summary>
     private static bool HasSystemMenu(ScriptVisionFrame frame)
     {
         var labels = frame.Text.Select(line => Compact(line.Text)).ToHashSet(StringComparer.Ordinal);
-        return labels.Contains("退出存档") || labels.Contains("重玩关卡") || labels.Contains("系统") && labels.Contains("保存存档");
+        return labels.Contains("退出存档") || labels.Contains("退出关卡") || labels.Contains("重玩关卡") || labels.Contains("系统") && labels.Contains("保存存档");
     }
 
     /// <summary>识别存档弹窗后校验完整两列四行，再点击目标卡片；不按桌面坐标选档。</summary>
-    private async Task EnterSaveAsync(Context context, int number)
+    private async Task EnterSaveAsync(Context context, int number, int timeoutSeconds)
     {
         context.Stage("选择存档" + number);
         while (true)
@@ -206,7 +210,22 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             var point = points[number - 1];
             try { await context.ClickAsync(point.X, point.Y).ConfigureAwait(false); }
             catch (ReobserveException) { continue; }
-            await context.WaitTextAsync(new(0, 0, 950, 100), text => text == "助理").ConfigureAwait(false);
+            try
+            {
+                await context.WaitTextAsync(new(0, 0, 950, 100), text => text == "助理", timeoutSeconds).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // 正常入档不增加读名操作；只有等待失败且仍在选档页时才检查刚点击的档位。
+                var selection = await context.ReadAsync(SaveTitle).ConfigureAwait(false);
+                if (Unique(selection, DailyMenuGeometry.IsSaveDialogTitle) is not null)
+                {
+                    var names = await context.ReadAsync(SaveSlotNameReader.NameRegion(point), selection.SnapshotId, ScriptTextStyle.SaveName).ConfigureAwait(false);
+                    if (!SaveSlotNameReader.HasCharacter(names.Text))
+                        throw new InvalidOperationException($"未读取到存档{number}，请确认存档已创建后继续。");
+                }
+                throw new InvalidOperationException($"存档{number}未能进入，请检查游戏后继续。");
+            }
             return;
         }
     }
@@ -241,7 +260,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
 
     private static async Task StartOfficialAsync(Context context, string requestedName)
     {
-        await DismissSystemAsync(context).ConfigureAwait(false);
+        await WaitForTownAsync(context).ConfigureAwait(false);
         context.Stage("打开助理，选择官方日常");
         await context.ClickTextAsync(new(0, 0, 950, 100), text => text == "助理", 0, -20).ConfigureAwait(false);
         var names = string.IsNullOrWhiteSpace(requestedName) ? new[] { "日常操作复制", "日常操作" } : [Compact(requestedName)];
@@ -267,7 +286,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
         context.Stage("确认运行官方日常");
         while (true)
         {
-            var (prompt, _) = await context.WaitTextAsync(new(260, 170, 450, 100), text => DailyRunPrompt.IsExpected(text, context.DailyName)).ConfigureAwait(false);
+            var (prompt, _) = await context.WaitMatchingFrameAsync(new(260, 170, 450, 100), frame => DailyRunPrompt.FindExpected(frame.Text, context.DailyName)).ConfigureAwait(false);
             var confirm = await context.ReadAsync(new(345, 295, 100, 60), prompt.SnapshotId).ConfigureAwait(false);
             var button = Unique(confirm, text => text == "确定") ?? throw new InvalidOperationException("运行确认弹窗没有唯一确定按钮。");
             try { await context.ClickAsync(button.Bounds.X + button.Bounds.Width / 2, button.Bounds.Y + button.Bounds.Height / 2).ConfigureAwait(false); return; }
@@ -275,7 +294,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
         }
     }
 
-    /// <summary>观察本次进度增长及同帧N/N标题左侧绿勾，持续3秒才完成；冷却与保存由游戏执行。</summary>
+    /// <summary>观察本次进度增长及同帧N/N标题左侧绿色状态标记，持续3秒才完成；冷却与保存由游戏执行。</summary>
     private async Task WaitCompletionAsync(Context context)
     {
         var epoch = Stopwatch.GetTimestamp();
@@ -288,7 +307,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             var completed = false;
             if (progress is not null && progress.Completed == progress.Total)
             {
-                // 列表可滚动且末行可能出视口；用户确认整体N/N标题左侧绿勾是官方结束标志。
+                // 列表可滚动且末行可能出视口；用户确认整体N/N标题左侧绿色状态标记是官方结束标志。
                 using var sidebar = ToBitmap(await vision.PixelsAsync(context.Target!, Sidebar, frame.SnapshotId, context.Token).ConfigureAwait(false));
                 var lines = frame.Text.Select(line => new OcrLine(line.Text,
                     new Rectangle(line.Bounds.X - Sidebar.X, line.Bounds.Y - Sidebar.Y, line.Bounds.Width, line.Bounds.Height), line.Confidence)).ToArray();
@@ -298,10 +317,10 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
                 progress, completed, frame.Text.Any(line => line.Text.TrimStart().StartsWith('×')));
             context.Stage(progress is null ? "等待识别本次日常进度"
                 : result.State == DailyScriptCompletionState.AwaitingStart
-                    ? completed ? $"已识别 {progress.Completed}/{progress.Total} 及绿勾，等待本次进度变化证据"
+                    ? completed ? $"已识别 {progress.Completed}/{progress.Total} 及绿色状态标记，等待本次进度变化证据"
                         : $"官方日常 {progress.Completed}/{progress.Total}，等待本次进度变化"
-                    : completed ? $"官方日常 {progress.Completed}/{progress.Total}，已识别完成绿勾，连续确认中"
-                        : $"官方日常 {progress.Completed}/{progress.Total}，等待标题完成绿勾");
+                    : completed ? $"官方日常 {progress.Completed}/{progress.Total}，已识别完成绿色标记，连续确认中"
+                        : $"官方日常 {progress.Completed}/{progress.Total}，等待标题绿色完成标记");
             if (result.State == DailyScriptCompletionState.VisualComplete)
             {
                 context.Stage(result.HasFailedItems ? "官方脚本已完成；部分中间步骤未成功" : "官方脚本已完成");
@@ -315,38 +334,72 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
     {
         var context = Create(session, stage, token);
         context.Stage("退出当前存档");
+        await DismissShuraPanelsAsync(context).ConfigureAwait(false);
+        await CollapseOfficialSidebarAsync(context).ConfigureAwait(false);
         // 实机齿轮入口叫“系统”；关卡内退出存档为禁用态，必须先返回城镇再退出。
         var settings = await OpenSystemAsync(context).ConfigureAwait(false);
         if (Unique(settings, text => text == "退出关卡") is not null)
         {
             await ConfirmSystemActionAsync(context, "退出关卡").ConfigureAwait(false);
             await WaitForTownAsync(context).ConfigureAwait(false);
+            await DismissShuraPanelsAsync(context).ConfigureAwait(false);
             await OpenSystemAsync(context).ConfigureAwait(false);
         }
         await ConfirmSystemActionAsync(context, "退出存档").ConfigureAwait(false);
         await context.WaitTextAsync(new(350, 530, 270, 70), text => text == "读取存档").ConfigureAwait(false);
     }
 
-    /// <summary>先确认场景再点其齿轮；统一菜单复用已打开的保存/系统界面。</summary>
+    /// <summary>同帧读取顶部、中央弹窗、底部操作区和侧栏标题，避开城镇大块地图文字。</summary>
+    private static async Task<ScriptVisionFrame> ReadScenePanelsAsync(Context context, long snapshot = 0)
+    {
+        var top = await context.ReadAsync(new(0, 0, 950, 100), snapshot).ConfigureAwait(false);
+        var center = await context.ReadAsync(new(255, 110, 440, 315), top.SnapshotId).ConfigureAwait(false);
+        var footer = await context.ReadAsync(new(90, 425, 760, 90), top.SnapshotId).ConfigureAwait(false);
+        var sidebar = await context.ReadAsync(new(759, 154, 182, 45), top.SnapshotId).ConfigureAwait(false);
+        return top with { Text = top.Text.Concat(center.Text).Concat(footer.Text).Concat(sidebar.Text).ToArray() };
+    }
+    /// <summary>所有重玩、退出、限额和保存操作共用此入口；设置会记忆页签，必须先选系统页并看到操作按钮。</summary>
     private static async Task<ScriptVisionFrame> OpenSystemAsync(Context context, bool knownBattle = false)
     {
-        while (true)
+        var elapsed = Stopwatch.StartNew(); var pause = context.PausedDuration;
+        var settingsSent = false; var systemTabSent = false;
+        while (elapsed.Elapsed - (context.PausedDuration - pause) < TimeSpan.FromSeconds(120))
         {
-            var frame = await context.ReadAsync(new(0, 0, 950, 600)).ConfigureAwait(false);
+            var frame = await ReadScenePanelsAsync(context).ConfigureAwait(false);
+            if (HasPendingDialog(frame)) { await Task.Delay(250, context.Token).ConfigureAwait(false); continue; }
             if (HasSystemMenu(frame)) return frame;
-            // 刷取流程刚完成本轮通关/拾取时已经确认在关卡内，不让随后一次小字OCR漏读推翻该状态。
-            var battle = knownBattle || HasBattleHud(frame);
-            if (!battle && Unique(frame, text => text == "助理") is null)
-                throw new InvalidOperationException("未确认城镇或关卡画面，无法打开系统菜单；窗口保留。");
-            try { await context.ClickAsync(battle ? 29 : 742, battle ? 574 : 565).ConfigureAwait(false); }
-            catch (ReobserveException) { continue; }
-            // 关卡中的“退出存档”是灰色禁用项，不能用它判断菜单已打开。
-            return (await context.WaitTextAsync(SystemMenuRegion, text => text == (battle ? "退出关卡" : "退出存档")).ConfigureAwait(false)).Item1;
+            if (HasSettingsPanel(frame))
+            {
+                if (!systemTabSent)
+                {
+                    context.Stage("选择系统页，准备操作");
+                    try { await context.ClickAsync(280, 80).ConfigureAwait(false); systemTabSent = true; }
+                    catch (ReobserveException) { continue; }
+                }
+            }
+            else if (await RecoverUnexpectedPanelAsync(context, frame, returnToTown: !knownBattle).ConfigureAwait(false)) continue;
+            else if (!settingsSent)
+            {
+                // 通关后小字可能漏读；已确认的关卡状态仍可决定使用哪一个设置入口。
+                var battle = knownBattle || HasBattleHud(frame);
+                if (!battle && !ShuraSceneVision.HasTownEntry(frame) && Unique(frame, text => text == "助理") is null)
+                    throw new InvalidOperationException("未确认城镇或关卡画面，无法打开系统菜单；窗口保留。");
+                try { await context.ClickAsync(battle ? 29 : 742, battle ? 574 : 565).ConfigureAwait(false); settingsSent = true; }
+                catch (ReobserveException) { continue; }
+            }
+            await Task.Delay(250, context.Token).ConfigureAwait(false);
         }
+        throw new TimeoutException("未能打开系统操作页，窗口保留。");
     }
 
+    /// <summary>标题与页签共同确认设置窗口，避免把背景城镇或其他弹窗误当成系统菜单。</summary>
+    private static bool HasSettingsPanel(ScriptVisionFrame frame)
+        => frame.Text.Any(line => Compact(line.Text) == "系统" && line.Bounds.X is >= 430 and <= 510 && line.Bounds.Y is >= 25 and <= 60)
+        && frame.Text.Any(line => Compact(line.Text) == "系统" && line.Bounds.X is >= 240 and <= 320 && line.Bounds.Y is >= 60 and <= 100)
+        && frame.Text.Any(line => Compact(line.Text) is "显示" or "声音" or "按键" or "其他"
+            && line.Bounds.X is >= 340 and <= 700 && line.Bounds.Y is >= 60 and <= 100);
     /// <summary>各刷关语句共用系统动作；重玩点固定按钮，弹窗出现后点固定确定，已发送动作不重复发送。</summary>
-    private static async Task ConfirmSystemActionAsync(Context context, string action)
+    private static async Task ConfirmSystemActionAsync(Context context, string action, Action<bool>? recordConfirmation = null)
     {
         if (action is "重玩关卡" or "退出关卡")
         {
@@ -357,13 +410,25 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             }
         }
         else await context.ClickTextAsync(SystemMenuRegion, text => text == action).ConfigureAwait(false);
+        await ConfirmSystemDialogAsync(context, action, recordConfirmation).ConfigureAwait(false);
+    }
+
+    private static readonly ScriptRect SystemActionPrompt = new(200, 130, 550, 150);
+
+    /// <summary>新操作和续跑共用确认框定位；回执未知时保留已尝试发送的状态。</summary>
+    private static async Task ConfirmSystemDialogAsync(Context context, string action, Action<bool>? recordConfirmation = null)
+    {
         while (true)
         {
-            var (frame, _) = await context.WaitTextAsync(new(200, 130, 550, 150), text => text.Contains(action, StringComparison.Ordinal)).ConfigureAwait(false);
+            var (frame, _) = await context.WaitTextAsync(SystemActionPrompt, text => text.Contains(action, StringComparison.Ordinal)).ConfigureAwait(false);
             if (action is "重玩关卡" or "退出关卡")
             {
-                try { await context.ClickAsync(420, 315).ConfigureAwait(false); return; }
-                catch (ReobserveException) { continue; }
+                try
+                {
+                    await context.ClickAsync(420, 315, recordConfirmation is null ? null : () => recordConfirmation(true)).ConfigureAwait(false);
+                    return;
+                }
+                catch (ReobserveException) { recordConfirmation?.Invoke(false); continue; }
             }
             var buttons = await context.ReadAsync(new(365, 290, 110, 65), frame.SnapshotId).ConfigureAwait(false);
             var confirm = Unique(buttons, text => text == "确定") ?? throw new InvalidOperationException("确认框缺少唯一确定按钮，窗口保留。");
@@ -372,28 +437,20 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
         }
     }
 
-    /// <summary>退出关卡后处理胜利评价再确认城镇；只在标题和评分同时匹配时关闭已校准的右上角。</summary>
+    /// <summary>退出关卡后处理胜利或失败评价再确认城镇；只在标题和评分同时匹配时关闭已校准的右上角。</summary>
     private static async Task WaitForTownAsync(Context context)
     {
         var elapsed = Stopwatch.StartNew(); var pause = context.PausedDuration;
-        var resultClosed = false; var townFrames = 0;
+        var townFrames = 0;
         while (elapsed.Elapsed - (context.PausedDuration - pause) < TimeSpan.FromSeconds(120))
         {
-            var frame = await context.ReadAsync(new(0, 0, 950, 500)).ConfigureAwait(false);
-            var victory = frame.Text.Any(line => Compact(line.Text) == "胜利" && line.Bounds.X is >= 410 and <= 540 && line.Bounds.Y is >= 45 and <= 90);
-            var score = frame.Text.Any(line => Compact(line.Text).StartsWith("综合评分", StringComparison.Ordinal)
-                && line.Bounds.X is >= 380 and <= 560 && line.Bounds.Y is >= 150 and <= 210);
-            if (victory && score)
+            var frame = await ReadScenePanelsAsync(context).ConfigureAwait(false);
+            if (await RecoverUnexpectedPanelAsync(context, frame, returnToTown: true).ConfigureAwait(false))
             {
                 townFrames = 0;
-                if (!resultClosed)
-                {
-                    context.Stage("关闭关卡胜利评价");
-                    try { await context.ClickAsync(691, 60).ConfigureAwait(false); resultClosed = true; }
-                    catch (ReobserveException) { continue; }
-                }
+                continue;
             }
-            else if (Unique(frame, text => text == "助理") is not null)
+            if (!HasPendingDialog(frame) && Unique(frame, text => text == "助理") is not null)
             {
                 if (++townFrames >= 2) return;
             }
@@ -432,7 +489,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
     }
 
     /// <summary>每个存档独立上下文；不可用画面自动等待恢复，已经发送的点击不在这里重放。</summary>
-    private sealed class Context(AutomationGameSession session, IScriptVision vision,
+    internal sealed class Context(AutomationGameSession session, IScriptVision vision,
         Action<string, ScriptRunState> report, Action<AutomationWindowTarget> targetChanged, ScriptRunControl? control,
         Guid run, Action<ScriptTraceEvent>? trace, CancellationToken token)
     {
@@ -450,6 +507,25 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
         private long _observedRevision;
         private TimeSpan _paused;
         public TimeSpan PausedDuration => _paused;
+        public (long Revision, TimeSpan Waited) ObservationContinuity => (control?.Revision ?? 0, _paused);
+
+        /// <summary>停止也结算暂停等待；否则拾取finally会把暂停误记成有效搜索时间。</summary>
+        private async Task<TimeSpan> WaitForControlAsync()
+        {
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                var paused = await control!.WaitAsync(token).ConfigureAwait(false);
+                _paused += paused;
+                return paused;
+            }
+            catch (OperationCanceledException)
+            {
+                // WaitAsync的等待只由暂停闸门产生，取消时没有返回值，仍须扣除这一段。
+                _paused += Stopwatch.GetElapsedTime(started);
+                throw;
+            }
+        }
         public void Stage(string value, string? diagnosticStage = null)
         {
             _stage = value; report(value, ScriptRunState.Running);
@@ -460,9 +536,11 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
 
         /// <summary>日志不收集任意OCR文本；菜单固定词、快照和点击回执足以区分识别失败与输入未生效。</summary>
         public void Trace(string kind, ScriptRect? region = null, int? x = null, int? y = null,
-            long? duration = null, string? result = null, IReadOnlyList<ScriptTraceText>? menu = null, int? textCount = null, int? attempt = null)
+            long? duration = null, string? result = null, IReadOnlyList<ScriptTraceText>? menu = null, int? textCount = null, int? attempt = null,
+            ScriptVisionTiming? timing = null)
             => trace?.Invoke(new(DateTimeOffset.UtcNow, run, session.Id, kind, _traceStage, _snapshot,
-                _capturedAt == 0 ? 0 : (long)Stopwatch.GetElapsedTime(_capturedAt).TotalMilliseconds, region, x, y, duration, result, menu, textCount, attempt));
+                _capturedAt == 0 ? 0 : (long)Stopwatch.GetElapsedTime(_capturedAt).TotalMilliseconds, region, x, y, duration, result, menu, textCount, attempt)
+            { VisionTiming = timing });
 
         public async Task<ScriptVisionFrame> ReadAsync(ScriptRect region, long snapshot = 0, ScriptTextStyle style = ScriptTextStyle.Normal)
         {
@@ -471,34 +549,44 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             try { frame = await ObserveAsync(target => vision.ReadAsync(target, region, token, snapshot, style), frame => frame.CapturedAt).ConfigureAwait(false); }
             catch (Exception error)
             {
-                Trace("observe-error", region, duration: elapsed.ElapsedMilliseconds,
-                    result: error.Data["ScriptVisionCode"] as string ?? error.GetType().Name);
+                TraceObservationError("observe-error", elapsed, error, region);
                 throw;
             }
             _snapshot = frame.SnapshotId;
             if (trace is not null)
             {
+                var difficultyPage = region == ShuraSceneVision.DifficultyMenu && ShuraSceneVision.HasDifficulty(frame);
                 var menu = frame.Text.Select(line => new ScriptTraceText(Compact(line.Text), line.Bounds, Math.Round(line.Confidence, 3)))
-                    .Where(line => IsDiagnosticMenuText(line.Text)).ToArray();
+                    .Where(line => IsDiagnosticMenuText(line.Text) || difficultyPage && line.Bounds.Y is >= 110 and <= 145
+                        && System.Text.RegularExpressions.Regex.IsMatch(line.Text, @"^[\p{IsCJKUnifiedIdeographs}]{2,8}\[[\p{IsCJKUnifiedIdeographs}]{2,4}\]$")).ToArray();
                 var fingerprint = region + ":" + string.Join("|", menu.Select(line => line.Text + line.Bounds));
                 // 同一等待画面最多每5秒记一次；变化立即记录，避免按截图频率刷满日志。
                 if (fingerprint != _lastObservation || Stopwatch.GetElapsedTime(_lastObservationAt) >= TimeSpan.FromSeconds(5))
                 {
-                    Trace("observe", region, duration: elapsed.ElapsedMilliseconds, menu: menu, textCount: frame.Text.Count);
+                    Trace("observe", region, duration: elapsed.ElapsedMilliseconds, menu: menu, textCount: frame.Text.Count, timing: frame.Timing);
                     _lastObservation = fingerprint; _lastObservationAt = Stopwatch.GetTimestamp();
                 }
             }
             return frame;
         }
 
-        private static bool IsDiagnosticMenuText(string text) => text is "助理" or "寒光市" or "天空顶" or "选择难度" or "系统" or "保存存档"
-            or "退出存档" or "重玩关卡" or "退出关卡" or "读取存档" or "确定" or "运行" or "日常操作复制"
+        /// <summary>记录原生阶段耗时和固定错误码，便于区分截图与识别超时。</summary>
+        private void TraceObservationError(string kind, Stopwatch elapsed, Exception error, ScriptRect? region = null)
+            => Trace(kind, region, duration: elapsed.ElapsedMilliseconds, result: error.Data["ScriptVisionCode"] as string ?? error.GetType().Name,
+                timing: error.Data["ScriptVisionTiming"] as ScriptVisionTiming);
+
+        private static bool IsDiagnosticMenuText(string text) => text is "助理" or "寒光市" or "天空顶" or "修罗模式" or "返回修罗" or "返回修罗地图" or "选择难度" or "系统" or "保存存档"
+            or "退出存档" or "重玩关卡" or "退出关卡" or "读取存档" or "确定" or "取消" or "运行" or "日常操作复制"
             or "背包" or "满" or "武器" or "装备" or "基因体" or "一键拆解" or "一键分解" or "掉落查看"
+            || System.Text.RegularExpressions.Regex.IsMatch(text, "^修罗[一二三四五六七八九十]$")
             || System.Text.RegularExpressions.Regex.IsMatch(text, @"^(?:(?:正常|挑战)(?:[0-9]+级)?|(?:简单|普通|困难|噩梦|地狱)[一二三四五六]?|[√V]?日常操作复制[0-9]+/[0-9]+)$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
         public async Task<ScriptSceneFrame> CaptureAsync()
         {
-            var scene = await ObserveAsync(target => vision.CaptureAsync(target, token), scene => scene.Frame.CapturedAt).ConfigureAwait(false);
+            var elapsed = Stopwatch.StartNew();
+            ScriptSceneFrame scene;
+            try { scene = await ObserveAsync(target => vision.CaptureAsync(target, token), scene => scene.Frame.CapturedAt).ConfigureAwait(false); }
+            catch (Exception error) { TraceObservationError("capture-error", elapsed, error); throw; }
             _snapshot = scene.Frame.SnapshotId;
             return scene;
         }
@@ -513,7 +601,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
                 token.ThrowIfCancellationRequested();
                 if (control is not null)
                 {
-                    var paused = await control.WaitAsync(token).ConfigureAwait(false); _paused += paused;
+                    var paused = await WaitForControlAsync().ConfigureAwait(false);
                     if (paused > TimeSpan.Zero) Trace("resume-observation", duration: (long)paused.TotalMilliseconds);
                 }
                 if (session.Completion.IsCompleted) throw new InvalidOperationException("本次游戏窗口已关闭。");
@@ -524,7 +612,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
                     _observedRevision = control?.Revision ?? 0;
                     var frame = await observe(Target).ConfigureAwait(false);
                     _capturedAt = capturedAt(frame);
-                    if (reconnected) report(_stage, ScriptRunState.Running);
+                    if (reconnected || _unavailableReported) report(_stage, ScriptRunState.Running);
                     if (_unavailableReported) { Trace("target-restored"); _unavailableReported = false; }
                     return frame;
                 }
@@ -551,7 +639,11 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             }
         }
 
-        public async Task<(ScriptVisionFrame, ScriptText)> WaitTextAsync(ScriptRect region, Func<string, bool> match, int seconds = 120)
+        public Task<(ScriptVisionFrame, ScriptText)> WaitTextAsync(ScriptRect region, Func<string, bool> match, int seconds = 120)
+            => WaitMatchingFrameAsync(region, frame => Unique(frame, match), seconds);
+
+        /// <summary>按同帧文字组合匹配；等待、暂停扣除与截图新鲜度仍走统一路径。</summary>
+        public async Task<(ScriptVisionFrame, ScriptText)> WaitMatchingFrameAsync(ScriptRect region, Func<ScriptVisionFrame, ScriptText?> match, int seconds = 120)
         {
             var elapsed = Stopwatch.StartNew();
             var pauseAtStart = _paused;
@@ -559,7 +651,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             while (elapsed.Elapsed - (_paused - pauseAtStart) < TimeSpan.FromSeconds(seconds))
             {
                 var frame = await ReadAsync(region).ConfigureAwait(false);
-                var found = Unique(frame, match);
+                var found = match(frame);
                 if (found is not null) { Trace("wait-matched", region, duration: elapsed.ElapsedMilliseconds); return (frame, found); }
                 await Task.Delay(500, token).ConfigureAwait(false);
             }
@@ -577,12 +669,17 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             }
         }
 
-        public async Task ClickAsync(int x, int y)
+        public async Task ClickAsync(int x, int y, Action? sending = null)
         {
             await RequireFreshInputAsync().ConfigureAwait(false);
             Trace("click-send", x: x, y: y);
             var elapsed = Stopwatch.StartNew();
-            try { await vision.ClickAsync(Target!, x, y, token).ConfigureAwait(false); Trace("click-ack", x: x, y: y, duration: elapsed.ElapsedMilliseconds); }
+            try
+            {
+                if (sending is null) await vision.ClickAsync(Target!, x, y, token).ConfigureAwait(false);
+                else await vision.ClickAsync(Target!, x, y, sending, token).ConfigureAwait(false);
+                Trace("click-ack", x: x, y: y, duration: elapsed.ElapsedMilliseconds);
+            }
             catch (ScriptTargetUnavailableException)
             {
                 Trace("click-rejected", x: x, y: y);
@@ -590,6 +687,13 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
                 throw new ReobserveException();
             }
             catch (Exception error) { Trace("click-error", x: x, y: y, result: error.Data["ScriptVisionCode"] as string ?? error.GetType().Name); throw; }
+        }
+
+        /// <summary>官方脚本正文只写入当前窗口，按最近观察和暂停版本校验后发送。</summary>
+        public async Task TypeTextAsync(string text)
+        {
+            await RequireFreshInputAsync().ConfigureAwait(false);
+            await vision.TypeTextAsync(Target!, text, token).ConfigureAwait(false);
         }
 
         /// <summary>后台移动同样绑定最近一次观察；不可用时重读画面，不保留旧走位决策。</summary>
@@ -603,11 +707,17 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             }
             catch (ScriptTargetUnavailableException) { await ReadAsync(new(0, 0, 950, 600)).ConfigureAwait(false); throw new ReobserveException(); }
         }
-        public async Task HoverAsync(int x, int y)
+        /// <summary>悬停也要求新鲜截图；材料限额读取可要求宿主提供独立于系统鼠标的窗口内坐标。</summary>
+        public async Task HoverAsync(int x, int y, bool requireBackground = false)
         {
             await RequireFreshInputAsync().ConfigureAwait(false);
             Trace("hover-send", x: x, y: y);
-            try { await vision.MovePointerAsync(Target!, x, y, token).ConfigureAwait(false); Trace("hover-ack", x: x, y: y); }
+            try
+            {
+                if (requireBackground) await vision.HoverInBackgroundAsync(Target!, x, y, token).ConfigureAwait(false);
+                else await vision.MovePointerAsync(Target!, x, y, token).ConfigureAwait(false);
+                Trace("hover-ack", x: x, y: y);
+            }
             catch (ScriptTargetUnavailableException) { await ReadAsync(new(0, 0, 950, 600)).ConfigureAwait(false); throw new ReobserveException(); }
         }
 
@@ -620,7 +730,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             catch (ScriptTargetUnavailableException) { await CaptureAsync().ConfigureAwait(false); throw new ReobserveException(); }
         }
 
-        /// <summary>首个上移与N切换由同一原生请求完成；回执前不重发，返回后计入1.5秒总预算。</summary>
+        /// <summary>首个上移与N切换由同一原生请求完成；回执前不重发，返回后计入本关资源配置的累计上移预算。</summary>
         public async Task ToggleBattleAiAndRiseAsync(int milliseconds)
         {
             await RequireFreshInputAsync().ConfigureAwait(false);
@@ -633,7 +743,7 @@ public sealed partial class OfficialScriptExecutor(IScriptVision vision, ScriptR
             token.ThrowIfCancellationRequested();
             if (control is not null)
             {
-                _paused += await control.WaitAsync(token).ConfigureAwait(false);
+                await WaitForControlAsync().ConfigureAwait(false);
                 // 暂停期间游戏可能继续运行，恢复后必须重新定位，不能点击暂停前的坐标。
                 if (_observedRevision != control.Revision)
                 {

@@ -11,6 +11,7 @@
 #include <wchar.h>
 #include "virtual_clock.h"
 #include "login_autofill.h"
+#include "background_pointer.h"
 
 /* 部分 MinGW 头文件缺少 IE8 起的该常量；取微软 WinINet 定义值。 */
 #ifndef INTERNET_SUPPRESS_COOKIE_PERSIST
@@ -41,6 +42,17 @@ static atl_ax_get_control_t g_atl_ax_get_control;
 static wchar_t g_page_url[2048];
 static int g_requested_zoom_percentage = 100;
 static unsigned int g_login_attempts;
+static BOOL g_game_flash_mode_pending;
+static BOOL g_game_flash_direct;
+
+/* 登录事件不包含 URL、页面文本或输入内容，由托管端再次按固定协议筛选。 */
+static void report_login_observation(unsigned int generation, const char *state,
+    const char *role, unsigned int evidence, long code)
+{
+    printf("login-state %u %s %s %u %ld\n", generation, state, role, evidence, code);
+    fflush(stdout);
+}
+static UINT g_pointer_message;
 static void update_browser_viewport(void);
 
 /* 导航完成后延迟到消息循环校准，避免在 IE 的 COM 事件调用栈中重入布局。 */
@@ -116,9 +128,80 @@ static HRESULT navigate_page(void)
     return result;
 }
 
+/* v3740aa 把 direct 放进了后备对象，外层实际启动的 Flash 仍是 Window。 */
+static BOOL supports_flash_mode_switch(const wchar_t *url)
+{
+    return login_url_matches(url, L"https://sbai.4399.com/4399swf/upload_swf/ftp15/linxy/20150324/gun/v3740aa.htm")
+        || login_url_matches(url, L"https://sda.4399.com/4399swf/upload_swf/ftp15/linxy/20150324/gun/v3740aa.htm");
+}
+
+/* MSHTML 把外层 ActiveX 的属性序列化为自己的 PARAM，位置在后备对象之前。
+ * 原位重建外层控件，让 Flash 初始化时读取所选模式，同时沿用官方文档和参数。 */
+static BOOL prepare_outer_flash_mode(IHTMLElement *element, BOOL direct)
+{
+    BSTR markup = NULL;
+    if (FAILED(IHTMLElement_get_outerHTML(element, &markup)) || !markup) return FALSE;
+    static const wchar_t window_param[] = L"<PARAM NAME=\"WMode\" VALUE=\"Window\">";
+    static const wchar_t direct_param[] = L"<PARAM NAME=\"WMode\" VALUE=\"Direct\">";
+    const wchar_t *previous = direct ? window_param : direct_param;
+    const wchar_t *selected = direct ? direct_param : window_param;
+    wchar_t *mode = wcsstr(markup, L"<PARAM NAME=\"WMode\" VALUE=\"");
+    BOOL inspected = mode != NULL;
+    if (mode && wcsncmp(mode, previous, ARRAYSIZE(window_param) - 1) == 0)
+    {
+        wmemcpy(mode, selected, ARRAYSIZE(window_param) - 1);
+        HRESULT result = IHTMLElement_put_outerHTML(element, markup);
+        if (FAILED(result)) log_hresult("apply Flash window mode", result);
+    }
+    SysFreeString(markup);
+    return inspected;
+}
+
+/* 只处理已知有问题的顶层包装页。控件准备好后，每次导航最多检查一次。 */
+static void prepare_game_flash_mode(void)
+{
+    if (!g_browser || !g_game_flash_mode_pending) return;
+    READYSTATE state;
+    /* 等包装页读完再取 outerHTML，避免替换仍在解析的对象。 */
+    if (FAILED(IWebBrowser2_get_ReadyState(g_browser, &state)) || state < READYSTATE_INTERACTIVE) return;
+    IDispatch *dispatch = NULL;
+    IHTMLDocument2 *document = NULL;
+    IWebBrowser2_get_Document(g_browser, &dispatch);
+    if (!dispatch) return;
+    IDispatch_QueryInterface(dispatch, &IID_IHTMLDocument2, (void **)&document);
+    IDispatch_Release(dispatch);
+    if (!document) return;
+
+    BSTR url = NULL;
+    IHTMLDocument2_get_URL(document, &url);
+    if (supports_flash_mode_switch(url))
+    {
+        IHTMLDocument3 *doc3 = NULL;
+        IHTMLDocument2_QueryInterface(document, &IID_IHTMLDocument3, (void **)&doc3);
+        if (doc3)
+        {
+            IHTMLElement *element = NULL;
+            BSTR id = SysAllocString(L"flashgame");
+            IHTMLDocument3_getElementById(doc3, id, &element);
+            SysFreeString(id);
+            if (element)
+            {
+                /* 改 DOM 会触发浏览器事件，先清标记，未解析到控件时才继续等。 */
+                g_game_flash_mode_pending = FALSE;
+                g_game_flash_mode_pending = !prepare_outer_flash_mode(element, g_game_flash_direct);
+                IHTMLElement_Release(element);
+            }
+            IHTMLDocument3_Release(doc3);
+        }
+    }
+    SysFreeString(url);
+    IHTMLDocument2_Release(document);
+}
+
 /* 停止旧导航并关闭 OLE 实例，刷新时不让旧 Flash 下载与新页面同时占用资源。 */
 static void destroy_browser(void)
 {
+    background_pointer_end();
     if (g_host_window) KillTimer(g_host_window, TIMER_FLASH_FIT);
     detach_login_events();
     if (g_browser != NULL)
@@ -147,7 +230,8 @@ static HRESULT recreate_browser(void)
     destroy_browser();
     g_login_done = FALSE;
     g_login_attempts = 0;
-    if (g_host_window && g_login_username[0]) SetTimer(g_host_window, 91, 500, NULL);
+    login_observation_reset();
+    if (g_host_window) SetTimer(g_host_window, 91, 500, NULL);
 
     RECT bounds;
     GetClientRect(g_host_window, &bounds);
@@ -297,6 +381,7 @@ static BOOL is_display_ready(void)
 {
     READYSTATE state = READYSTATE_UNINITIALIZED;
     if (!g_browser || FAILED(IWebBrowser2_get_ReadyState(g_browser, &state)) || state < READYSTATE_INTERACTIVE) return FALSE;
+    prepare_game_flash_mode();
     IDispatch *dispatch = NULL, *flash = NULL;
     IHTMLDocument3 *document = NULL;
     IHTMLElement *element = NULL;
@@ -327,8 +412,8 @@ static BOOL is_display_ready(void)
     return ready;
 }
 
-/* 将 Flash 模块导入的计时 API 改到宿主自有的连续虚拟时钟。 */
-static BOOL patch_timer_imports(HMODULE target_module, unsigned int *matched_imports)
+/* 只替换Flash自身的计时和鼠标查询导入；不改系统DLL或其他进程。 */
+static BOOL patch_flash_imports(HMODULE target_module, unsigned int *matched_imports)
 {
     if (target_module == NULL)
     {
@@ -378,6 +463,7 @@ static BOOL patch_timer_imports(HMODULE target_module, unsigned int *matched_imp
             IMAGE_IMPORT_BY_NAME *import =
                 (IMAGE_IMPORT_BY_NAME *)(base + name_thunk->u1.AddressOfData);
             FARPROC replacement = NULL;
+            BOOL timer_import = TRUE;
             if (strcmp((const char *)import->Name, "GetTickCount") == 0
                 || strcmp((const char *)import->Name, "timeGetTime") == 0)
             {
@@ -387,13 +473,23 @@ static BOOL patch_timer_imports(HMODULE target_module, unsigned int *matched_imp
             {
                 replacement = (FARPROC)virtual_clock_query_performance_counter;
             }
+            else if (strcmp((const char *)import->Name, "GetCursorPos") == 0)
+            {
+                replacement = (FARPROC)background_pointer_get_cursor_pos;
+                timer_import = FALSE;
+            }
+            else if (strcmp((const char *)import->Name, "WindowFromPoint") == 0)
+            {
+                replacement = (FARPROC)(uintptr_t)background_pointer_window_from_point;
+                timer_import = FALSE;
+            }
 
             if (replacement == NULL)
             {
                 continue;
             }
 
-            (*matched_imports)++;
+            if (timer_import) (*matched_imports)++;
             if (address_thunk->u1.Function == (DWORD_PTR)replacement)
             {
                 continue;
@@ -439,7 +535,7 @@ static BOOL is_flash_runtime_module(HMODULE module)
 }
 
 /* Flash ActiveX 会随浏览器页面动态载入，因此每次切换倍率都重新扫描当前模块。 */
-static BOOL patch_loaded_timer_imports(void)
+static BOOL patch_loaded_flash_imports(void)
 {
     HANDLE snapshot = CreateToolhelp32Snapshot(
         TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
@@ -459,7 +555,7 @@ static BOOL patch_loaded_timer_imports(void)
         do
         {
             if (is_flash_runtime_module(module.hModule)
-                && !patch_timer_imports(module.hModule, &matched_imports))
+                && !patch_flash_imports(module.hModule, &matched_imports))
             {
                 succeeded = FALSE;
                 break;
@@ -488,7 +584,7 @@ static BOOL apply_speed(float speed)
     {
         return FALSE;
     }
-    return patch_loaded_timer_imports();
+    return patch_loaded_flash_imports();
 }
 
 /*
@@ -570,11 +666,12 @@ static DWORD WINAPI command_reader(void *unused)
             argument.value = speed;
             PostMessageW(g_host_window, WM_HOST_SPEED, request_id, argument.bits);
         }
-        else if (strncmp(command, "reload", 6) == 0)
+        else if (strcmp(command, "reload") == 0 || strcmp(command, "reload-direct") == 0)
         {
-            /* 同步等待浏览器线程执行 Refresh，让上层能区分成功和空操作。 */
-            LRESULT reload_result = SendMessageW(g_host_window, WM_HOST_RELOAD, 0, 0);
-            report_reply(request_id, reload_result != 0 ? "reload-ok" : "reload-error");
+            /* 3D 使用独立回执，旧宿主不能把普通刷新误报成模式已切换。 */
+            BOOL direct = strcmp(command, "reload-direct") == 0;
+            LRESULT reload_result = SendMessageW(g_host_window, WM_HOST_RELOAD, direct, 0);
+            report_reply(request_id, reload_result ? (direct ? "reload-direct-ok" : "reload-ok") : "reload-error");
         }
         else if (sscanf(command, "scale %u", &width) == 1)
         {
@@ -603,11 +700,32 @@ static DWORD WINAPI command_reader(void *unused)
 
 static LRESULT CALLBACK host_window_proc(HWND window, UINT message, WPARAM word, LPARAM value)
 {
+    if (g_pointer_message && message == g_pointer_message)
+    {
+        if (!word) { background_pointer_end(); return 1; }
+        HWND target = (HWND)word;
+        DWORD owner = 0; wchar_t name[128];
+        GetWindowThreadProcessId(target, &owner);
+        if (owner != GetCurrentProcessId() || !IsChild(window, target)
+            || !GetClassNameW(target, name, ARRAYSIZE(name)) || wcscmp(name, L"MacromediaFlashPlayerActiveX")) return 0;
+        int x = (short)LOWORD(value), y = (short)HIWORD(value);
+        if (x < 0 || y < 0 || x >= 950 || y >= 600 || !patch_loaded_flash_imports()) return 0;
+        background_pointer_begin(target, x, y);
+        return 1;
+    }
     switch (message)
     {
         case WM_TIMER:
-            if (word == 91 && (++g_login_attempts >= 120 || (g_browser && login_tick(g_browser))))
-                KillTimer(window, 91);
+            if (word == 91)
+            {
+                prepare_game_flash_mode();
+                if (g_browser && login_tick(g_browser)) KillTimer(window, 91);
+                else if (++g_login_attempts >= 120)
+                {
+                    login_observation_timeout();
+                    KillTimer(window, 91);
+                }
+            }
             /* ReadyState/DocumentComplete 不涵盖后续 SWF 初始化；它仍可把 Stage 改回 NoScale。
              * 只检查当前 Flash 属性并按需纠正，不周期重写 IE 倍率或移动窗口，避免闪帧。 */
             if (word == TIMER_FLASH_FIT) fit_flash_content();
@@ -630,11 +748,13 @@ static LRESULT CALLBACK host_window_proc(HWND window, UINT message, WPARAM word,
             }
             g_login_done = FALSE;
             g_login_attempts = 0;
-            if (g_login_username[0]) SetTimer(window, 91, 500, NULL);
+            login_observation_reset();
+            SetTimer(window, 91, 500, NULL);
             return 0;
         }
         case WM_SIZE:
         case WM_HOST_LAYOUT:
+            if (message == WM_HOST_LAYOUT) prepare_game_flash_mode();
             update_browser_viewport();
             return 0;
 
@@ -652,6 +772,10 @@ static LRESULT CALLBACK host_window_proc(HWND window, UINT message, WPARAM word,
         case WM_HOST_RELOAD:
             if (g_atl_ax_get_control != NULL)
             {
+                BOOL supported = supports_flash_mode_switch(g_page_url);
+                if (word && !supported) return 0;
+                g_game_flash_direct = word != 0;
+                g_game_flash_mode_pending = supported;
                 HRESULT result = recreate_browser();
                 if (FAILED(result))
                 {
@@ -747,8 +871,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     (void)command_line;
     (void)show_command;
     g_login_auto_submit = TRUE;
+    g_login_observer = report_login_observation;
 
     configure_dpi_awareness();
+    g_pointer_message = RegisterWindowMessageW(BQTJ_BACKGROUND_POINTER_MESSAGE);
 
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -766,6 +892,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     }
 
     wcsncpy(g_page_url, page, ARRAYSIZE(g_page_url) - 1);
+    /* v3740aa 新窗口默认启用 Stage3D；后续刷新由当前窗口的选择决定。 */
+    g_game_flash_direct = supports_flash_mode_switch(g_page_url);
+    g_game_flash_mode_pending = g_game_flash_direct;
     /* 父窗口有效即视为宿主已经起来：先报启动阶段，再进入耗时的 IE/Flash 初始化。 */
     report_stage("start");
     /*

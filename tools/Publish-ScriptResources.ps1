@@ -13,7 +13,7 @@ Add-Type -AssemblyName System.IO.Compression
 $stream = [IO.File]::Open($archivePath, [IO.FileMode]::CreateNew)
 $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($source in @(@{ Directory = 'resources/scripts'; Target = 'scripts' }, @{ Directory = 'resources/automation/sky-top'; Target = 'scripts/resources/loot' })) {
+    foreach ($source in @(@{ Directory = 'resources/scripts'; Target = 'scripts' }, @{ Directory = 'resources/automation'; Target = 'scripts/resources/automation' })) {
         $root = [IO.Path]::GetFullPath((Join-Path $repositoryRoot $source.Directory))
         foreach ($file in Get-ChildItem -LiteralPath $root -File -Recurse) {
             $relative = [IO.Path]::GetRelativePath($root, $file.FullName).Replace([char]92, [char]47)
